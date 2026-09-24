@@ -15,7 +15,7 @@ system and the z3 C++ API) it is built entirely on actively maintained Python li
 | --- | --- | --- |
 | PDDL+ parsing and grounding support | VAL parser + TIM | [unified-planning](https://github.com/aiplan4eu/unified-planning) `PDDLReader` (processes, events, `#t` effects) |
 | Integration of continuous change | Piranha | [sympy](https://www.sympy.org) |
-| SMT solving | z3 (C++) | [z3-solver](https://github.com/Z3Prover/z3) (`qfnra-nlsat`) |
+| SMT solving | z3 (C++), `qfnra-nlsat` tactic | [z3-solver](https://github.com/Z3Prover/z3), default solver with `qfnra-nlsat` fallback |
 
 ## Installation
 
@@ -46,7 +46,9 @@ The options mirror the original binary:
 | `-v` | print timings to stderr |
 | `-d` | print the state trace of the model (events, running processes, fluent values) |
 | `--epsilon E` | minimum gap between happenings (default `1/10`, as in the original) |
-| `--solver` | `qfnra-nlsat` (default) or z3's `default` solver |
+| `--solver` | `default` (z3's general solver, falling back to `qfnra-nlsat` on *unknown*) or `qfnra-nlsat` (the tactic the original uses) |
+| `--flows` | `sum` (default, one guarded term per operator) or `cases` (the original's one implication per combination of running operators) |
+| `--undefined-numeric V` | give numeric fluents the problem leaves uninitialised the value `V` instead of leaving them unconstrained |
 | `--timeout S` | overall time limit in seconds |
 | `-o FILE` | also write the plan to `FILE` |
 
@@ -105,10 +107,24 @@ programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` ha
    constraints that force a happening where an event or process condition changes sign, and
    timed initial literals follow the C++ encoder. The encoding is incremental: deepening adds
    happenings to the same solver and the goal is passed as an assumption.
+
+   Continuous change can be encoded in two ways. `--flows cases` is the original's: one
+   implication per combination of running operators, which is exponential in the number of
+   operators changing a fluent. `--flows sum` (the default) writes the fluent after the
+   interval as its value before plus one `If(running, term, 0)` per group of operators, which
+   is the same polynomial arithmetic in a linear number of terms. The two flow encodings are
+   checked against each other in the test suite.
 5. **Search** (`pysmtplan.planner`): iterative deepening over the number of happenings, then
    plan extraction from the z3 model.
 
 ## Differences from the original
+
+* The default configuration is z3's general solver with the guarded-sum flow encoding. On the
+  bundled benchmarks it is consistently faster than the original's `qfnra-nlsat` tactic with
+  the case-split flows (for example 1s instead of 14s on `gen_events_prob04`, 0.2s instead of
+  1.5s on `gen_linear_prob08`); the original configuration is available with
+  `--solver qfnra-nlsat --flows cases`. The nlsat tactic is used automatically when the
+  default solver answers *unknown*.
 
 * Mutual exclusion covers every read/write conflict between two actions at the same happening
   (literal conditions against conflicting effects, numeric conditions or effect expressions
@@ -132,17 +148,20 @@ programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` ha
   reader.
 * Continuous change must be polynomial in time.
 * Numeric fluents without an initial value are left unconstrained, with a warning (the
-  original behaves the same way; the `generator_events` benchmark relies on it).
+  original behaves the same way; the `generator_events` benchmark relies on it). Such free
+  variables make the SMT problem much harder: `gen_events_prob05` times out after minutes
+  as shipped but solves in seconds with `--undefined-numeric 0`.
 * The encoding inherits the semantics of the original: an event enabled by the effects of an
   action fires at the next happening, not instantaneously.
 
 ## Benchmarks
 
 `benchmarks/` contains the PDDL+ benchmark domains distributed with SMTPlan+ (see
-[`benchmarks/README.md`](benchmarks/README.md)). On a laptop the `car_nodrag`,
-`generator_linear` and `generator_events` instances with a few tanks solve in well under a
-second each; the number of flows grows exponentially with the number of operators that change
-one fluent, so the larger generator instances take longer, as with the original.
+[`benchmarks/README.md`](benchmarks/README.md)). With the default configuration and an
+8-happening bound, every `car_nodrag`, `generator_linear`, `generator_nonlinear` and
+`generator_toricelli` instance solves in at most a few seconds on a laptop, and so do the
+`generator_events` instances with up to four tanks. The larger event instances leave `ptime`
+uninitialised (see Limitations) and need `--undefined-numeric 0` to solve quickly.
 
 ## Development
 

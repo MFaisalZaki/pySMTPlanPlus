@@ -157,6 +157,7 @@ class HappeningEncoder:
         self.til: dict[int, list[z3.BoolRef]] = {}
         self._goal: z3.BoolRef | None = None
         self._goal_horizon = 0
+        self._answered_by: z3.Solver = self.solver
         self._build_tables()
 
     # -- setup -----------------------------------------------------------
@@ -630,13 +631,34 @@ class HappeningEncoder:
         return goal
 
     def check(self, H: int | None = None) -> z3.CheckSatResult:
+        """Check whether a plan with ``H`` happenings exists.
+
+        With the default solver an *unknown* answer that is not a timeout is
+        retried with the ``qfnra-nlsat`` tactic, which is complete for
+        non-linear real arithmetic.
+        """
         H = self.H if H is None else H
         if H > self.H:
             self.encode(H)
-        return self.solver.check(self.goal_assumption(H))
+        goal = self.goal_assumption(H)
+        self._answered_by = self.solver
+        result = self.solver.check(goal)
+        if result == z3.unknown and self.opt.solver == "default":
+            reason = self.solver.reason_unknown()
+            if "timeout" not in reason and "canceled" not in reason:
+                fallback = z3.Tactic("qfnra-nlsat").solver()
+                if self.opt.solver_timeout is not None:
+                    fallback.set("timeout", int(self.opt.solver_timeout * 1000))
+                fallback.add(*self.solver.assertions())
+                self._answered_by = fallback
+                result = fallback.check(goal)
+        return result
+
+    def reason_unknown(self) -> str:
+        return self._answered_by.reason_unknown()
 
     def model(self) -> z3.ModelRef:
-        return self.solver.model()
+        return self._answered_by.model()
 
     def to_smt2(self, H: int) -> str:
         """The encoding for ``H`` happenings, with the goal asserted, in SMT-LIB 2."""

@@ -238,8 +238,9 @@ def compute_static_fluents(problem: Problem) -> set[Fluent]:
 
 
 class _Grounder:
-    def __init__(self, problem: Problem):
+    def __init__(self, problem: Problem, undefined_numeric_default: Fraction | None = None):
         self.problem = problem
+        self.undefined_numeric_default = undefined_numeric_default
         env = problem.environment
         self.em = env.expression_manager
         self.substituter = env.substituter
@@ -269,14 +270,26 @@ class _Grounder:
         expr = self.substituter.substitute(expr, subs)
         expr = self.substituter.substitute(expr, self.static_values)
         expr = self.simplifier.simplify(expr)
-        self._check_static_defined(expr)
+        if any(f.fluent() in self.static_fluents for f in collect_fluents(expr)):
+            # a static fluent without an initial value survived simplification
+            self._default_undefined_statics(expr)
+            expr = self.substituter.substitute(expr, self.static_values)
+            expr = self.simplifier.simplify(expr)
         return expr
 
-    def _check_static_defined(self, expr: FNode) -> None:
+    def _default_undefined_statics(self, expr: FNode) -> None:
+        """Static fluents without an initial value get the default, or are an error."""
         for fluent_exp in collect_fluents(expr):
-            if fluent_exp.fluent() in self.static_fluents:
+            if fluent_exp.fluent() not in self.static_fluents:
+                continue
+            if fluent_exp.fluent().type.is_bool_type():
+                self.static_values[fluent_exp] = self.em.FALSE()
+            elif self.undefined_numeric_default is not None:
+                self.static_values[fluent_exp] = self.em.Real(self.undefined_numeric_default)
+            else:
                 raise UnsupportedFeatureError(
-                    f"static fluent {fluent_exp} has no value in the initial state"
+                    f"static fluent {fluent_exp} has no value in the initial state "
+                    "(use undefined_numeric_default to give it one)"
                 )
 
     def conditions(self, exprs: Iterable[FNode], subs: dict[FNode, FNode]) -> list[FNode] | None:
@@ -486,12 +499,16 @@ class _Grounder:
         ordered = sorted(mentioned, key=str)
         literals = [f for f in ordered if f.fluent().type.is_bool_type()]
         functions = [f for f in ordered if not f.fluent().type.is_bool_type()]
-        for f in functions:
-            if f not in self.initial_values:
-                warnings.warn(
-                    f"numeric fluent {f} has no initial value; it is left unconstrained",
-                    stacklevel=3,
-                )
+        undefined = [f for f in functions if f not in self.initial_values]
+        if undefined and self.undefined_numeric_default is not None:
+            for f in undefined:
+                self.initial_values[f] = self.undefined_numeric_default
+        elif undefined:
+            names = ", ".join(str(f) for f in undefined)
+            warnings.warn(
+                f"numeric fluents without an initial value are left unconstrained: {names}",
+                stacklevel=3,
+            )
         return GroundProblem(
             problem=problem,
             literals=literals,
@@ -510,6 +527,10 @@ class _Grounder:
         )
 
 
-def ground(problem: Problem) -> GroundProblem:
-    """Ground a unified-planning problem."""
-    return _Grounder(problem).run()
+def ground(problem: Problem, undefined_numeric_default: Fraction | None = None) -> GroundProblem:
+    """Ground a unified-planning problem.
+
+    ``undefined_numeric_default`` is assigned to numeric fluents the initial
+    state leaves undefined; when it is ``None`` they stay unconstrained.
+    """
+    return _Grounder(problem, undefined_numeric_default).run()

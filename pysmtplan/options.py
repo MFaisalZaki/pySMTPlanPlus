@@ -19,10 +19,18 @@ class PlannerOptions:
       that may occur at a single happening (``-c``, minimum 2).
     * ``min_happening_gap`` is the minimum time between two consecutive
       happenings (the original hard codes 1/10).
+    * ``solver`` is ``"default"`` for z3's general solver (with a fallback to
+      the ``qfnra-nlsat`` tactic when it answers *unknown*) or
+      ``"qfnra-nlsat"`` for the tactic the original uses exclusively.
     * ``flow_encoding`` selects how continuous change between happenings is
       encoded: ``"sum"`` (default) writes each fluent as its previous value
       plus one guarded term per operator, ``"cases"`` reproduces the original
-      encoder's one implication per combination of running operators.
+      encoder's one implication per combination of running operators.  The
+      default solver works best with ``"sum"``, the nlsat tactic with
+      ``"cases"``.
+    * ``undefined_numeric_default`` gives numeric fluents without an initial
+      value this value instead of leaving them unconstrained (the original
+      leaves them unconstrained, which is what ``None`` does).
     """
 
     lower_bound: int = 1
@@ -30,8 +38,9 @@ class PlannerOptions:
     step_size: int = 1
     cascade_bound: int = 2
     min_happening_gap: Fraction = Fraction(1, 10)
-    solver: str = "qfnra-nlsat"
+    solver: str = "default"
     flow_encoding: str = "sum"
+    undefined_numeric_default: Fraction | None = None
     solver_timeout: float | None = None
     time_limit: float | None = None
     random_seed: int | None = None
@@ -55,3 +64,5 @@ class PlannerOptions:
             raise ValueError("solver must be 'qfnra-nlsat' or 'default'")
         if self.flow_encoding not in ("sum", "cases"):
             raise ValueError("flow_encoding must be 'sum' or 'cases'")
+        if self.undefined_numeric_default is not None:
+            self.undefined_numeric_default = Fraction(self.undefined_numeric_default)

@@ -69,9 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--solver",
-        choices=("qfnra-nlsat", "default"),
-        default="qfnra-nlsat",
-        help="z3 solver: the nlsat tactic (default) or the general solver",
+        choices=("default", "qfnra-nlsat"),
+        default="default",
+        help="z3 solver: the general solver (default, falls back to nlsat on 'unknown') "
+        "or the qfnra-nlsat tactic used by the original",
     )
     parser.add_argument(
         "--flows",
@@ -79,6 +80,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="sum",
         help="flow encoding: one guarded term per operator (default) or, as in the "
         "original, one implication per combination of running operators",
+    )
+    parser.add_argument(
+        "--undefined-numeric",
+        type=Fraction,
+        default=None,
+        metavar="V",
+        help="initial value for numeric fluents the problem leaves undefined "
+        "(default: leave them unconstrained, as the original does)",
     )
     parser.add_argument(
         "--timeout",
@@ -107,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         min_happening_gap=args.epsilon,
         solver=args.solver,
         flow_encoding=args.flows,
+        undefined_numeric_default=args.undefined_numeric,
         time_limit=args.timeout,
         random_seed=args.seed,
         normalize_pddl=not args.no_normalize,

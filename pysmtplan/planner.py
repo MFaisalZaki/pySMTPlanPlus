@@ -40,7 +40,7 @@ class Planner:
         self.options = options or PlannerOptions()
         self.problem = problem
         started = time.perf_counter()
-        self.ground: GroundProblem = ground(problem)
+        self.ground: GroundProblem = ground(problem, self.options.undefined_numeric_default)
         self._log(f"Grounded:\t{time.perf_counter() - started:.3f} seconds")
         started = time.perf_counter()
         self.algebra = Algebraist(self.ground)
@@ -95,7 +95,7 @@ class Planner:
                 self._log(f"Total time:\t{elapsed:.3f} seconds")
                 return PlannerResult(plan, tried, elapsed)
             if result == z3.unknown:
-                reason = self.encoder.solver.reason_unknown()
+                reason = self.encoder.reason_unknown()
                 if "timeout" in reason or "canceled" in reason:
                     return PlannerResult(None, tried, time.perf_counter() - started, timed_out=True)
                 raise PySMTPlanError(f"solver returned unknown: {reason}")

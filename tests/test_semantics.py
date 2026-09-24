@@ -2,6 +2,8 @@
 
 from fractions import Fraction
 
+from pysmtplan import UnsupportedFeatureError
+
 from .conftest import make_planner
 
 CHAIN_DOMAIN = """
@@ -187,3 +189,34 @@ def test_flow_encodings_agree(domain, problem):
         assert plan is not None
         traces[encoding] = [(t.time, dict(t.values)) for t in plan.trace]
     assert traces["sum"] == traces["cases"]
+
+
+UNDEFINED_DOMAIN = """
+(define (domain undef) (:requirements :fluents)
+  (:functions (x) (y) (k))
+  (:action add :parameters () :precondition () :effect (and (increase (x) (y)) (assign (y) (k)))))
+"""
+
+
+def test_undefined_static_fluent_is_an_error_without_a_default():
+    problem = "(define (problem u) (:domain undef) (:init (= (x) 1)) (:goal (= (x) 1)))"
+    with pytest.raises(UnsupportedFeatureError, match="static fluent k"):
+        make_planner(UNDEFINED_DOMAIN, problem)
+
+
+def test_undefined_numeric_fluents_warn_or_take_the_default():
+    problem = "(define (problem u) (:domain undef) (:init (= (x) 1) (= (k) 2)) (:goal (= (x) 1)))"
+    with pytest.warns(UserWarning, match="unconstrained: y"):
+        free = make_planner(UNDEFINED_DOMAIN, problem, upper_bound=2, debug=True)
+    plan = free.plan()
+    assert plan is not None and plan.happenings == 1
+    fixed = make_planner(
+        UNDEFINED_DOMAIN, problem, upper_bound=2, debug=True, undefined_numeric_default=3
+    )
+    plan = fixed.plan()
+    assert plan is not None and dict(plan.trace[0].values)["y"] == 3
+    # with both x and the static k undefined, the default covers them too
+    problem = "(define (problem u) (:domain undef) (:init) (:goal (= (x) 5)))"
+    both = make_planner(UNDEFINED_DOMAIN, problem, upper_bound=3, undefined_numeric_default=5)
+    plan = both.plan()
+    assert plan is not None and plan.happenings == 1
