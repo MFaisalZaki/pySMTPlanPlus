@@ -1,0 +1,664 @@
+"""The happening-based SMT encoding of SMTPlan+ (Cashmore et al., ICAPS 2016).
+
+A plan with ``H`` happenings is encoded over happenings ``h = 0 .. H-1``.
+Each happening has a time ``t[h]`` and a gap ``d[h]`` to the next one.  The
+state at a happening is a chain of ``B`` layers (``B`` is the cascade bound):
+layer 0 is the state on arrival (after continuous change and timed initial
+literals), events fire at layers ``0 .. B-2`` and write the next layer, and
+actions read layer ``B-2`` and write layer ``B-1``.  Between happenings the
+numeric fluents follow the polynomial flows computed by the
+:class:`~pysmtplan.algebra.Algebraist`.
+
+The encoding is incremental: :meth:`HappeningEncoder.encode` extends the
+solver to ``H`` happenings and the goal is passed to the solver as an
+assumption so that the same solver can be reused for the next horizon.
+
+Deviations from the original C++ encoder are deliberate and documented in
+the README: mutual exclusion covers every read/write conflict between two
+operators at one happening (the original only guards at-start conditions
+against at-start delete effects), over-all literal conditions are also
+checked when the action ends (the original does this only for numeric
+conditions) and event effects at cascade layer ``b`` write layer ``b+1``
+for every cascade bound (the original hard-codes the last two layers).
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from fractions import Fraction
+
+import z3
+from unified_planning.model import EffectKind, FNode
+
+from .algebra import Algebraist, sympy_to_callable_terms
+from .errors import UnsupportedFeatureError
+from .grounding import (
+    GroundAction,
+    GroundDurativeAction,
+    GroundEffect,
+    GroundEvent,
+    GroundProblem,
+    GroundProcess,
+    to_fraction,
+)
+from .options import PlannerOptions
+
+
+def real_val(value: object) -> z3.ArithRef:
+    fraction = to_fraction(value)
+    return z3.RealVal(f"{fraction.numerator}/{fraction.denominator}")
+
+
+def z3_or(args: list[z3.BoolRef]) -> z3.BoolRef:
+    if not args:
+        return z3.BoolVal(False)
+    if len(args) == 1:
+        return args[0]
+    return z3.Or(*args)
+
+
+def z3_and(args: list[z3.BoolRef]) -> z3.BoolRef:
+    if not args:
+        return z3.BoolVal(True)
+    if len(args) == 1:
+        return args[0]
+    return z3.And(*args)
+
+
+def collect_comparisons(expr: FNode) -> list[tuple[FNode, FNode]]:
+    """All numeric comparisons ``(lhs, rhs)`` occurring in a condition."""
+    if (expr.is_le() or expr.is_lt() or expr.is_equals()) and not expr.args[0].type.is_bool_type():
+        if expr.args[0].type.is_user_type():
+            return []
+        return [(expr.args[0], expr.args[1])]
+    out: list[tuple[FNode, FNode]] = []
+    for arg in expr.args:
+        out.extend(collect_comparisons(arg))
+    return out
+
+
+def literal_polarities(expr: FNode, positive: bool = True) -> set[tuple[FNode, bool]]:
+    """Ground boolean fluents in a condition, with the polarity they occur in."""
+    if expr.is_fluent_exp():
+        return {(expr, positive)} if expr.fluent().type.is_bool_type() else set()
+    if expr.is_not():
+        return literal_polarities(expr.args[0], not positive)
+    if expr.is_implies():
+        return literal_polarities(expr.args[0], not positive) | literal_polarities(
+            expr.args[1], positive
+        )
+    if expr.is_iff():
+        out: set[tuple[FNode, bool]] = set()
+        for arg in expr.args:
+            out |= literal_polarities(arg, True) | literal_polarities(arg, False)
+        return out
+    out = set()
+    for arg in expr.args:
+        out |= literal_polarities(arg, positive)
+    return out
+
+
+def numeric_fluents(expr: FNode) -> set[FNode]:
+    """Ground numeric fluents read by an expression."""
+    if expr.is_fluent_exp():
+        return set() if expr.fluent().type.is_bool_type() else {expr}
+    out: set[FNode] = set()
+    for arg in expr.args:
+        out |= numeric_fluents(arg)
+    return out
+
+
+@dataclass
+class _Reader:
+    """An operator part that reads the state at a happening."""
+
+    op_id: int
+    variable: z3.BoolRef
+    literals: set[tuple[int, bool]] = field(default_factory=set)
+    functions: set[int] = field(default_factory=set)
+
+
+@dataclass
+class _Writer:
+    """An operator part that writes the state at a happening."""
+
+    op_id: int
+    variable: z3.BoolRef
+    adds: set[int] = field(default_factory=set)
+    deletes: set[int] = field(default_factory=set)
+    functions: set[int] = field(default_factory=set)
+    reads: set[int] = field(default_factory=set)
+
+
+class HappeningEncoder:
+    """Incrementally encodes a ground PDDL+ problem into a z3 solver."""
+
+    def __init__(self, ground: GroundProblem, algebra: Algebraist, options: PlannerOptions):
+        self.g = ground
+        self.alg = algebra
+        self.opt = options
+        self.B = options.cascade_bound
+        self.H = 0
+        self.solver = self._make_solver()
+        self.assertions = 0
+
+        self.t: list[z3.ArithRef] = []
+        self.d: list[z3.ArithRef] = []
+        self.lit: list[list[list[z3.BoolRef]]] = [[] for _ in ground.literals]
+        self.fn: list[list[list[z3.ArithRef]]] = [[] for _ in ground.functions]
+        self.sta: dict[int, list[z3.BoolRef]] = {}
+        self.end: dict[int, list[z3.BoolRef]] = {}
+        self.run: dict[int, list[z3.BoolRef]] = {}
+        self.dur: dict[int, list[z3.ArithRef]] = {}
+        self.ev: dict[int, list[list[z3.BoolRef]]] = {}
+        self.til: dict[int, list[z3.BoolRef]] = {}
+        self._goal: z3.BoolRef | None = None
+        self._goal_horizon = 0
+        self._build_tables()
+
+    # -- setup -----------------------------------------------------------
+
+    def _make_solver(self) -> z3.Solver:
+        if self.opt.solver == "qfnra-nlsat":
+            solver = z3.Tactic("qfnra-nlsat").solver()
+        else:
+            solver = z3.Solver()
+        if self.opt.solver_timeout is not None:
+            solver.set("timeout", int(self.opt.solver_timeout * 1000))
+        if self.opt.random_seed is not None:
+            z3.set_param("smt.random_seed", self.opt.random_seed)
+            z3.set_param("nlsat.seed", self.opt.random_seed)
+        return solver
+
+    def _build_tables(self) -> None:
+        """Index which operators add, delete or assign each fluent."""
+        n_lit, n_fn = len(self.g.literals), len(self.g.functions)
+        self.lit_start_add = [[] for _ in range(n_lit)]
+        self.lit_start_del = [[] for _ in range(n_lit)]
+        self.lit_end_add = [[] for _ in range(n_lit)]
+        self.lit_end_del = [[] for _ in range(n_lit)]
+        self.lit_event_add = [[] for _ in range(n_lit)]
+        self.lit_event_del = [[] for _ in range(n_lit)]
+        self.lit_til_add = [[] for _ in range(n_lit)]
+        self.lit_til_del = [[] for _ in range(n_lit)]
+        self.fn_start_assign = [[] for _ in range(n_fn)]
+        self.fn_end_assign = [[] for _ in range(n_fn)]
+        self.fn_event_assign = [[] for _ in range(n_fn)]
+        self.fn_til_assign = [[] for _ in range(n_fn)]
+
+        def register(effects: Iterable[GroundEffect], op_id: int, add, delete, assign) -> None:
+            for e in effects:
+                if e.is_boolean:
+                    idx = self.g.literal_index[e.fluent]
+                    (add if e.is_add else delete)[idx].append(op_id)
+                elif not e.is_continuous:
+                    assign[self.g.function_index[e.fluent]].append(op_id)
+
+        for a in self.g.actions:
+            register(a.effects, a.id, self.lit_start_add, self.lit_start_del, self.fn_start_assign)
+        for d in self.g.durative_actions:
+            register(
+                d.start_effects, d.id, self.lit_start_add, self.lit_start_del, self.fn_start_assign
+            )
+            register(d.end_effects, d.id, self.lit_end_add, self.lit_end_del, self.fn_end_assign)
+        for ev in self.g.events:
+            register(
+                ev.effects, ev.id, self.lit_event_add, self.lit_event_del, self.fn_event_assign
+            )
+        for til in self.g.tils:
+            register(til.effects, til.id, self.lit_til_add, self.lit_til_del, self.fn_til_assign)
+
+    def add(self, constraint: z3.BoolRef) -> None:
+        self.solver.add(constraint)
+        self.assertions += 1
+
+    # -- expressions -----------------------------------------------------
+
+    def expr(self, e: FNode, h: int, b: int) -> z3.ExprRef:
+        """Translate a ground expression evaluated at happening ``h``, layer ``b``."""
+        if e.is_fluent_exp():
+            if e.fluent().type.is_bool_type():
+                return self.lit[self.g.literal_index[e]][h][b]
+            return self.fn[self.g.function_index[e]][h][b]
+        if e.is_bool_constant():
+            return z3.BoolVal(e.is_true())
+        if e.is_int_constant() or e.is_real_constant():
+            return real_val(e.constant_value())
+        args = [self.expr(a, h, b) for a in e.args]
+        if e.is_and():
+            return z3_and(args)
+        if e.is_or():
+            return z3_or(args)
+        if e.is_not():
+            return z3.Not(args[0])
+        if e.is_implies():
+            return z3.Implies(args[0], args[1])
+        if e.is_iff():
+            return args[0] == args[1]
+        if e.is_plus():
+            return z3.Sum(args) if len(args) > 1 else args[0]
+        if e.is_minus():
+            return args[0] - args[1]
+        if e.is_times():
+            return z3.Product(args) if len(args) > 1 else args[0]
+        if e.is_div():
+            return args[0] / args[1]
+        if e.is_le():
+            return args[0] <= args[1]
+        if e.is_lt():
+            return args[0] < args[1]
+        if e.is_equals():
+            return args[0] == args[1]
+        raise UnsupportedFeatureError(f"unsupported expression {e}")
+
+    def conditions(self, conds: Iterable[FNode], h: int, b: int) -> z3.BoolRef:
+        return z3_and([self.expr(c, h, b) for c in conds])
+
+    def _term(self, coeff, monomial, h: int) -> z3.ArithRef:
+        factors: list[z3.ArithRef] = [real_val(coeff)]
+        for symbol, exponent in monomial.items():
+            if symbol is self.alg.t:
+                base = self.d[h]
+            else:
+                base = self.fn[self.alg.fluent_id(symbol)][h][self.B - 1]
+            factors.extend([base] * exponent)
+        return z3.Product(factors) if len(factors) > 1 else factors[0]
+
+    @staticmethod
+    def _sum(terms: list[z3.ArithRef]) -> z3.ArithRef:
+        if not terms:
+            return real_val(0)
+        return z3.Sum(terms) if len(terms) > 1 else terms[0]
+
+    def flow_expr(self, polynomial, h: int) -> z3.ArithRef:
+        """A flow polynomial over the interval starting at happening ``h``."""
+        return self._sum([self._term(c, m, h) for c, m in sympy_to_callable_terms(polynomial)])
+
+    def guarded_flow_expr(self, polynomial, h: int) -> z3.ArithRef:
+        """A guarded flow: terms with operator indicators become ``If(running, term, 0)``."""
+        groups: dict[frozenset[int], list[z3.ArithRef]] = defaultdict(list)
+        for coeff, monomial in sympy_to_callable_terms(polynomial):
+            operators = frozenset(
+                self.alg.operator_id(s) for s in monomial if self.alg.is_indicator(s)
+            )
+            rest = {s: e for s, e in monomial.items() if not self.alg.is_indicator(s)}
+            groups[operators].append(self._term(coeff, rest, h))
+        terms = []
+        for operators, parts in sorted(groups.items(), key=lambda kv: sorted(kv[0])):
+            value = self._sum(parts)
+            if operators:
+                guard = z3_and([self.run[op][h] for op in sorted(operators)])
+                value = z3.If(guard, value, real_val(0))
+            terms.append(value)
+        return self._sum(terms)
+
+    # -- encoding ---------------------------------------------------------
+
+    def encode(self, H: int) -> None:
+        """Extend the encoding to ``H`` happenings."""
+        for h in range(self.H, H):
+            self._declare(h)
+            self._encode_timing(h)
+            if h == 0:
+                self._encode_initial_state()
+            self._encode_tils(h)
+            for a in self.g.actions:
+                self._encode_action(a, h)
+            for d in self.g.durative_actions:
+                self._encode_durative(d, h)
+            for p in self.g.processes:
+                self._encode_process(p, h)
+            for ev in self.g.events:
+                self._encode_event(ev, h)
+            self._encode_literal_support(h)
+            self._encode_function_support(h)
+            self._encode_function_flows(h)
+            self._encode_mutexes(h)
+        self.H = max(self.H, H)
+
+    def _declare(self, h: int) -> None:
+        self.t.append(z3.Real(f"t{h}"))
+        self.d.append(z3.Real(f"d{h}"))
+        for i, lit in enumerate(self.g.literals):
+            self.lit[i].append([z3.Bool(f"{lit}@{h}.{b}") for b in range(self.B)])
+        for i, fn in enumerate(self.g.functions):
+            self.fn[i].append([z3.Real(f"{fn}@{h}.{b}") for b in range(self.B)])
+        for op in itertools.chain(self.g.durative_actions, self.g.processes):
+            self.sta.setdefault(op.id, []).append(z3.Bool(f"{op.label}@{h}.sta"))
+            self.end.setdefault(op.id, []).append(z3.Bool(f"{op.label}@{h}.end"))
+            self.run.setdefault(op.id, []).append(z3.Bool(f"{op.label}@{h}.run"))
+            self.dur.setdefault(op.id, []).append(z3.Real(f"{op.label}@{h}.dur"))
+        for a in self.g.actions:
+            self.sta.setdefault(a.id, []).append(z3.Bool(f"{a.label}@{h}.sta"))
+        for ev in self.g.events:
+            self.ev.setdefault(ev.id, []).append(
+                [z3.Bool(f"{ev.label}@{h}.{b}") for b in range(self.B - 1)]
+            )
+        for til in self.g.tils:
+            self.til.setdefault(til.id, []).append(z3.Bool(f"til{til.id}@{h}"))
+
+    def _encode_timing(self, h: int) -> None:
+        if h == 0:
+            self.add(self.t[0] == 0)
+        else:
+            self.add(self.t[h] == self.t[h - 1] + self.d[h - 1])
+            self.add(self.t[h] > self.t[h - 1])
+        self.add(self.d[h] >= real_val(self.opt.min_happening_gap))
+
+    def _encode_initial_state(self) -> None:
+        for i, lit in enumerate(self.g.literals):
+            var = self.lit[i][0][0]
+            self.add(var if lit in self.g.initial_true else z3.Not(var))
+        for i, fn in enumerate(self.g.functions):
+            if fn in self.g.initial_values:
+                self.add(self.fn[i][0][0] == real_val(self.g.initial_values[fn]))
+
+    def _encode_tils(self, h: int) -> None:
+        for til in self.g.tils:
+            var = self.til[til.id][h]
+            time = real_val(til.time)
+            self.add(var == (self.t[h] == time))
+            if h > 0:
+                # a happening must coincide with the TIL if the plan spans it
+                self.add((self.t[h] - time) * (self.t[h - 1] - time) >= 0)
+            for e in til.effects:
+                if e.is_boolean:
+                    target = self.lit[self.g.literal_index[e.fluent]][h][0]
+                    self.add(z3.Implies(var, target if e.is_add else z3.Not(target)))
+                else:
+                    target = self.fn[self.g.function_index[e.fluent]][h][0]
+                    self.add(z3.Implies(var, target == self.expr(e.value, h, 0)))
+
+    # -- discrete effects -------------------------------------------------
+
+    def _apply_effects(
+        self, trigger: z3.BoolRef, effects: Iterable[GroundEffect], h: int, read: int, write: int
+    ) -> None:
+        """``trigger`` at happening ``h`` applies ``effects`` from layer ``read`` to ``write``."""
+        for e in effects:
+            if e.is_continuous:
+                continue
+            if e.is_boolean:
+                target = self.lit[self.g.literal_index[e.fluent]][h][write]
+                self.add(z3.Implies(trigger, target if e.is_add else z3.Not(target)))
+                continue
+            fid = self.g.function_index[e.fluent]
+            before = self.fn[fid][h][read]
+            after = self.fn[fid][h][write]
+            value = self.expr(e.value, h, read)
+            if e.kind == EffectKind.ASSIGN:
+                self.add(z3.Implies(trigger, after == value))
+            elif e.kind == EffectKind.INCREASE:
+                self.add(z3.Implies(trigger, after == before + value))
+            elif e.kind == EffectKind.DECREASE:
+                self.add(z3.Implies(trigger, after == before - value))
+            else:
+                raise UnsupportedFeatureError(f"unsupported effect kind {e.kind}")
+
+    # -- operators --------------------------------------------------------
+
+    def _encode_action(self, a: GroundAction, h: int) -> None:
+        sta = self.sta[a.id][h]
+        self.add(z3.Implies(sta, self.conditions(a.preconditions, h, self.B - 2)))
+        self._apply_effects(sta, a.effects, h, self.B - 2, self.B - 1)
+
+    def _encode_running_operator(self, op_id: int, h: int) -> None:
+        """Constraints H9-H10 / P7-P8: start, run, end and remaining duration."""
+        sta, end, run, dur = (
+            self.sta[op_id][h],
+            self.end[op_id][h],
+            self.run[op_id][h],
+            self.dur[op_id][h],
+        )
+        self.add(run == (dur > 0))
+        self.add(z3.Not(run) == (dur == 0))
+        self.add(z3.Implies(sta, run))
+        self.add(z3.Implies(end, dur == 0))
+        if h > 0:
+            prev_run, prev_dur = self.run[op_id][h - 1], self.dur[op_id][h - 1]
+            self.add(z3.Implies(prev_run, dur == prev_dur - self.d[h - 1]))
+            self.add(z3.Implies(end, prev_run))
+            self.add(z3.Implies(sta, z3.Not(prev_run)))
+            self.add(z3.Implies(run, z3.Or(prev_run, sta)))
+            self.add(z3.Implies(z3.Not(run), z3.Or(z3.Not(prev_run), end)))
+        else:
+            self.add(z3.Not(end))
+            self.add(run == sta)
+
+    def _encode_durative(self, d: GroundDurativeAction, h: int) -> None:
+        self._encode_running_operator(d.id, h)
+        sta, end, run, dur = (
+            self.sta[d.id][h],
+            self.end[d.id][h],
+            self.run[d.id][h],
+            self.dur[d.id][h],
+        )
+        b = self.B - 2
+        lower = self.expr(d.duration_lower, h, b)
+        upper = self.expr(d.duration_upper, h, b)
+        self.add(z3.Implies(sta, dur > lower if d.lower_open else dur >= lower))
+        self.add(z3.Implies(sta, dur < upper if d.upper_open else dur <= upper))
+        self.add(z3.Implies(sta, self.conditions(d.start_conditions, h, b)))
+        self.add(z3.Implies(end, self.conditions(d.end_conditions, h, b)))
+        overall = self.conditions(d.overall_conditions, h, b)
+        self.add(z3.Implies(run, overall))
+        self.add(z3.Implies(end, overall))
+        self._apply_effects(sta, d.start_effects, h, b, self.B - 1)
+        self._apply_effects(end, d.end_effects, h, b, self.B - 1)
+
+    def _boundary_constraints(self, conds: list[FNode], h: int) -> list[z3.BoolRef]:
+        """The 'must' constraints: no comparison changes sign between h-1 and h."""
+        out = []
+        for cond in conds:
+            for lhs, rhs in collect_comparisons(cond):
+                before = self.expr(lhs, h - 1, self.B - 1) - self.expr(rhs, h - 1, self.B - 1)
+                after = self.expr(lhs, h, 0) - self.expr(rhs, h, 0)
+                out.append(before * after >= 0)
+        return out
+
+    def _encode_process(self, p: GroundProcess, h: int) -> None:
+        self._encode_running_operator(p.id, h)
+        self.add(self.run[p.id][h] == self.conditions(p.preconditions, h, self.B - 1))
+        if h > 0:
+            for must in self._boundary_constraints(p.preconditions, h):
+                self.add(z3.Implies(self.run[p.id][h - 1], must))
+
+    def _encode_event(self, ev: GroundEvent, h: int) -> None:
+        for b in range(self.B - 1):
+            trigger = self.ev[ev.id][h][b]
+            self.add(trigger == self.conditions(ev.preconditions, h, b))
+            self._apply_effects(trigger, ev.effects, h, b, b + 1)
+        if h > 0:
+            for must in self._boundary_constraints(ev.preconditions, h):
+                self.add(must)
+
+    # -- frame axioms -----------------------------------------------------
+
+    def _encode_literal_support(self, h: int) -> None:
+        """Constraints H1-H4 / P5-P6: explanatory frame axioms for literals."""
+        for i in range(len(self.g.literals)):
+            vars_h = self.lit[i][h]
+            for b in range(1, self.B):
+                adders = [vars_h[b - 1]] + [self.ev[e][h][b - 1] for e in self.lit_event_add[i]]
+                deleters = [z3.Not(vars_h[b - 1])] + [
+                    self.ev[e][h][b - 1] for e in self.lit_event_del[i]
+                ]
+                if b == self.B - 1:
+                    adders += [self.sta[op][h] for op in self.lit_start_add[i]]
+                    adders += [self.end[op][h] for op in self.lit_end_add[i]]
+                    deleters += [self.sta[op][h] for op in self.lit_start_del[i]]
+                    deleters += [self.end[op][h] for op in self.lit_end_del[i]]
+                self.add(z3.Implies(vars_h[b], z3_or(adders)))
+                self.add(z3.Implies(z3.Not(vars_h[b]), z3_or(deleters)))
+            if h > 0:
+                previous = self.lit[i][h - 1][self.B - 1]
+                adders = [previous] + [self.til[t][h] for t in self.lit_til_add[i]]
+                deleters = [z3.Not(previous)] + [self.til[t][h] for t in self.lit_til_del[i]]
+                self.add(z3.Implies(vars_h[0], z3_or(adders)))
+                self.add(z3.Implies(z3.Not(vars_h[0]), z3_or(deleters)))
+
+    def _encode_function_support(self, h: int) -> None:
+        """Constraints H5-H6: a numeric fluent only changes when something assigns it."""
+        for i in range(len(self.g.functions)):
+            vars_h = self.fn[i][h]
+            for b in range(1, self.B):
+                changers = [self.ev[e][h][b - 1] for e in self.fn_event_assign[i]]
+                if b == self.B - 1:
+                    changers += [self.sta[op][h] for op in self.fn_start_assign[i]]
+                    changers += [self.end[op][h] for op in self.fn_end_assign[i]]
+                self.add(z3_or(changers + [vars_h[b - 1] == vars_h[b]]))
+
+    def _encode_function_flows(self, h: int) -> None:
+        """Continuous change between happenings ``h-1`` and ``h``."""
+        if h == 0:
+            return
+        for i in range(len(self.g.functions)):
+            arrive = self.fn[i][h][0]
+            leave = self.fn[i][h - 1][self.B - 1]
+            til_vars = [self.til[t][h] for t in self.fn_til_assign[i]]
+            if not self.alg.has_flows(i):
+                self.add(z3_or([arrive == leave] + til_vars))
+                continue
+            no_til = z3_and([z3.Not(v) for v in til_vars])
+            if self.opt.flow_encoding == "sum":
+                value = self.guarded_flow_expr(self.alg.sum_flows[i], h - 1)
+                self.add(z3.Implies(no_til, arrive == value))
+                continue
+            idle = z3_and([z3.Not(self.run[op][h - 1]) for op in self.alg.contributors(i)])
+            self.add(z3.Implies(z3.And(idle, no_til), arrive == leave))
+            for flow in self.alg.flows[i]:
+                active = z3_and(
+                    [
+                        self.run[op][h - 1] if running else z3.Not(self.run[op][h - 1])
+                        for op, running in sorted(flow.condition.items())
+                    ]
+                )
+                self.add(
+                    z3.Implies(
+                        z3.And(active, no_til), arrive == self.flow_expr(flow.polynomial, h - 1)
+                    )
+                )
+
+    # -- mutual exclusion -------------------------------------------------
+
+    def _readers_and_writers(self, h: int) -> tuple[list[_Reader], list[_Writer]]:
+        readers: list[_Reader] = []
+        writers: list[_Writer] = []
+        lit_idx, fn_idx = self.g.literal_index, self.g.function_index
+
+        def reader(op_id: int, var: z3.BoolRef, conds: Iterable[FNode]) -> None:
+            r = _Reader(op_id, var)
+            for c in conds:
+                r.literals |= {(lit_idx[f], pol) for f, pol in literal_polarities(c)}
+                r.functions |= {fn_idx[f] for f in numeric_fluents(c)}
+            if r.literals or r.functions:
+                readers.append(r)
+
+        def writer(op_id: int, var: z3.BoolRef, effects: Iterable[GroundEffect]) -> None:
+            w = _Writer(op_id, var)
+            for e in effects:
+                if e.is_continuous:
+                    continue
+                if e.is_boolean:
+                    (w.adds if e.is_add else w.deletes).add(lit_idx[e.fluent])
+                else:
+                    w.functions.add(fn_idx[e.fluent])
+                    w.reads |= {fn_idx[f] for f in numeric_fluents(e.value)}
+            if w.adds or w.deletes or w.functions:
+                writers.append(w)
+
+        for a in self.g.actions:
+            reader(a.id, self.sta[a.id][h], a.preconditions)
+            writer(a.id, self.sta[a.id][h], a.effects)
+        for d in self.g.durative_actions:
+            reader(
+                d.id, self.sta[d.id][h], d.start_conditions + [d.duration_lower, d.duration_upper]
+            )
+            reader(d.id, self.end[d.id][h], d.end_conditions + d.overall_conditions)
+            reader(d.id, self.run[d.id][h], d.overall_conditions)
+            writer(d.id, self.sta[d.id][h], d.start_effects)
+            writer(d.id, self.end[d.id][h], d.end_effects)
+        return readers, writers
+
+    def _encode_mutexes(self, h: int) -> None:
+        """Two actions may not read and write the same fluent at one happening."""
+        readers, writers = self._readers_and_writers(h)
+        seen: set[tuple[int, int]] = set()
+
+        def exclude(x: z3.BoolRef, y: z3.BoolRef) -> None:
+            key = (x.get_id(), y.get_id())
+            if key in seen or (key[1], key[0]) in seen:
+                return
+            seen.add(key)
+            self.add(z3.Or(z3.Not(x), z3.Not(y)))
+
+        for r in readers:
+            for w in writers:
+                if r.op_id == w.op_id:
+                    continue
+                conflict = (r.functions & w.functions) or any(
+                    (pol and lit in w.deletes) or (not pol and lit in w.adds)
+                    for lit, pol in r.literals
+                )
+                if conflict:
+                    exclude(r.variable, w.variable)
+        for w1, w2 in itertools.combinations(writers, 2):
+            if w1.op_id == w2.op_id:
+                continue
+            if (
+                (w1.functions & w2.functions)
+                or (w1.reads & w2.functions)
+                or (w2.reads & w1.functions)
+            ):
+                exclude(w1.variable, w2.variable)
+
+    # -- goal and solving -------------------------------------------------
+
+    def goal_assumption(self, H: int) -> z3.BoolRef:
+        """A fresh literal implying the goal at the last of ``H`` happenings."""
+        if self._goal is not None and self._goal_horizon == H:
+            return self._goal
+        last = H - 1
+        parts = [self.expr(goal, last, self.B - 1) for goal in self.g.goals]
+        parts += [z3.Not(self.run[d.id][last]) for d in self.g.durative_actions]
+        goal = z3.Bool(f"goal@{H}")
+        self.add(z3.Implies(goal, z3_and(parts)))
+        self._goal, self._goal_horizon = goal, H
+        return goal
+
+    def check(self, H: int | None = None) -> z3.CheckSatResult:
+        H = self.H if H is None else H
+        if H > self.H:
+            self.encode(H)
+        return self.solver.check(self.goal_assumption(H))
+
+    def model(self) -> z3.ModelRef:
+        return self.solver.model()
+
+    def to_smt2(self, H: int) -> str:
+        """The encoding for ``H`` happenings, with the goal asserted, in SMT-LIB 2."""
+        self.encode(H)
+        self.solver.push()
+        self.solver.add(self.goal_assumption(H))
+        text = self.solver.to_smt2()
+        self.solver.pop()
+        return text
+
+
+def model_value(model: z3.ModelRef, var: z3.ExprRef) -> Fraction | float | bool:
+    """Read a variable from a z3 model as a Python value."""
+    value = model.eval(var, model_completion=True)
+    if z3.is_true(value):
+        return True
+    if z3.is_false(value):
+        return False
+    if z3.is_rational_value(value):
+        return Fraction(value.numerator_as_long(), value.denominator_as_long())
+    if z3.is_int_value(value):
+        return Fraction(value.as_long())
+    if z3.is_algebraic_value(value):
+        return float(value.as_decimal(15).rstrip("?"))
+    raise ValueError(f"unexpected model value {value}")
