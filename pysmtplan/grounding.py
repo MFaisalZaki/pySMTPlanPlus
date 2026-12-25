@@ -1,52 +1,37 @@
 """Grounding of a unified-planning PDDL+ problem.
 
-unified-planning ships a grounder, but it refuses problems with processes or
-events, so this module instantiates operators itself with the expression
-substituter and simplifier of unified-planning.  Static fluents (fluents no
-operator, event, process or timed initial literal ever modifies) are replaced
-by their initial value and operators whose conditions then simplify to
-``false`` are dropped, mirroring the ``filterOps`` step of VAL that the
-original SMTPlan relies on.
+unified-planning's ``Grounder`` compiler does not handle processes, events or
+continuous effects, so operators are instantiated here, but with the pieces
+unified-planning provides: ``GrounderHelper`` enumerates the parameter
+bindings (pruning those a static precondition rules out) and its simplifier
+replaces static fluents (fluents nothing ever modifies) by their initial
+value, ``ExpressionQuantifiersRemover`` expands quantifiers over the objects
+and ``FreeVarsExtractor`` collects the fluents an expression reads.
+Operators whose conditions simplify to ``false`` are dropped, mirroring the
+``filterOps`` step of VAL that the original SMTPlan relies on.
 """
 
 from __future__ import annotations
 
-import itertools
 import warnings
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+from unified_planning.engines.compilers import GrounderHelper
+from unified_planning.engines.compilers.utils import split_all_ands
 from unified_planning.model import (
     DurativeAction,
     Effect,
     EffectKind,
-    Event,
-    Fluent,
     FNode,
     InstantaneousAction,
     Problem,
-    Process,
 )
+from unified_planning.model.fluent import get_all_fluent_exp
+from unified_planning.model.walkers import ExpressionQuantifiersRemover
 
 from .errors import UnsupportedFeatureError
-
-Operator = "GroundAction | GroundDurativeAction | GroundProcess | GroundEvent"
-
-
-def to_fraction(value: object) -> Fraction:
-    """Convert a numeric constant of unified-planning to a Fraction."""
-    if isinstance(value, Fraction):
-        return value
-    if isinstance(value, bool):
-        raise TypeError("boolean is not a number")
-    if isinstance(value, int):
-        return Fraction(value)
-    if isinstance(value, float):
-        return Fraction(repr(value))
-    if isinstance(value, str):
-        return Fraction(value)
-    raise TypeError(f"cannot convert {value!r} to a Fraction")
 
 
 @dataclass(frozen=True)
@@ -59,7 +44,7 @@ class GroundEffect:
 
     @property
     def is_boolean(self) -> bool:
-        return self.fluent.fluent().type.is_bool_type()
+        return self.fluent.type.is_bool_type()
 
     @property
     def is_add(self) -> bool:
@@ -75,14 +60,12 @@ class GroundEffect:
 
 
 @dataclass
-class GroundAction:
-    """An instantaneous action."""
+class GroundOperator:
+    """What every ground operator has: an id, and a name and arguments for its label."""
 
     id: int
     name: str
     parameters: tuple[str, ...]
-    preconditions: list[FNode]
-    effects: list[GroundEffect]
 
     @property
     def label(self) -> str:
@@ -90,12 +73,37 @@ class GroundAction:
 
 
 @dataclass
-class GroundDurativeAction:
+class GroundAction(GroundOperator):
+    """An instantaneous action."""
+
+    preconditions: list[FNode]
+    effects: list[GroundEffect]
+
+    @property
+    def reads(self) -> list[FNode]:
+        return self.preconditions
+
+    @property
+    def writes(self) -> list[GroundEffect]:
+        return self.effects
+
+
+class GroundProcess(GroundAction):
+    """A process: runs whenever its precondition holds, with continuous effects."""
+
+    @property
+    def continuous_effects(self) -> list[GroundEffect]:
+        return self.effects
+
+
+class GroundEvent(GroundAction):
+    """An event: fires instantaneously whenever its precondition holds."""
+
+
+@dataclass
+class GroundDurativeAction(GroundOperator):
     """A durative action with start, end and over-all parts."""
 
-    id: int
-    name: str
-    parameters: tuple[str, ...]
     duration_lower: FNode
     duration_upper: FNode
     lower_open: bool
@@ -108,38 +116,18 @@ class GroundDurativeAction:
     continuous_effects: list[GroundEffect] = field(default_factory=list)
 
     @property
-    def label(self) -> str:
-        return "(" + " ".join((self.name, *self.parameters)) + ")"
-
-
-@dataclass
-class GroundProcess:
-    """A process: runs whenever its precondition holds, with continuous effects."""
-
-    id: int
-    name: str
-    parameters: tuple[str, ...]
-    preconditions: list[FNode]
-    effects: list[GroundEffect]
+    def reads(self) -> list[FNode]:
+        return [
+            self.duration_lower,
+            self.duration_upper,
+            *self.start_conditions,
+            *self.overall_conditions,
+            *self.end_conditions,
+        ]
 
     @property
-    def label(self) -> str:
-        return "(" + " ".join((self.name, *self.parameters)) + ")"
-
-
-@dataclass
-class GroundEvent:
-    """An event: fires instantaneously whenever its precondition holds."""
-
-    id: int
-    name: str
-    parameters: tuple[str, ...]
-    preconditions: list[FNode]
-    effects: list[GroundEffect]
-
-    @property
-    def label(self) -> str:
-        return "(" + " ".join((self.name, *self.parameters)) + ")"
+    def writes(self) -> list[GroundEffect]:
+        return [*self.start_effects, *self.end_effects, *self.continuous_effects]
 
 
 @dataclass
@@ -162,7 +150,6 @@ class GroundProblem:
     function_index: dict[FNode, int]
     initial_true: set[FNode]
     initial_values: dict[FNode, Fraction]
-    static_values: dict[FNode, FNode]
     goals: list[FNode]
     actions: list[GroundAction]
     durative_actions: list[GroundDurativeAction]
@@ -171,93 +158,41 @@ class GroundProblem:
     tils: list[GroundTIL]
 
     @property
-    def operators(
-        self,
-    ) -> Iterator[GroundAction | GroundDurativeAction | GroundProcess | GroundEvent]:
-        yield from self.actions
-        yield from self.durative_actions
-        yield from self.processes
-        yield from self.events
-
-    @property
     def plan_operators(self) -> Iterator[GroundAction | GroundDurativeAction]:
         """Operators that can appear in a plan (actions, not processes or events)."""
         yield from self.actions
         yield from self.durative_actions
 
-    def label(self, operator_id: int) -> str:
-        for op in self.operators:
-            if op.id == operator_id:
-                return op.label
-        raise KeyError(operator_id)
-
-
-def flatten_conjunction(expr: FNode) -> list[FNode]:
-    """Split a (possibly nested) conjunction into its conjuncts."""
-    if expr.is_and():
-        out: list[FNode] = []
-        for arg in expr.args:
-            out.extend(flatten_conjunction(arg))
-        return out
-    if expr.is_true():
-        return []
-    return [expr]
-
-
-def collect_fluents(expr: FNode) -> Iterator[FNode]:
-    """Yield every ground fluent expression occurring in ``expr``."""
-    if expr.is_fluent_exp():
-        yield expr
-    for arg in expr.args:
-        yield from collect_fluents(arg)
-
-
-def compute_static_fluents(problem: Problem) -> set[Fluent]:
-    """Fluents never modified by any operator, event, process or TIL."""
-    modified: set[Fluent] = set()
-
-    def mark(effects: Iterable[Effect]) -> None:
-        for effect in effects:
-            modified.add(effect.fluent.fluent())
-
-    for action in problem.actions:
-        if isinstance(action, InstantaneousAction):
-            mark(action.effects)
-        elif isinstance(action, DurativeAction):
-            for effects in action.effects.values():
-                mark(effects)
-            for effects in action.continuous_effects.values():
-                mark(effects)
-    for process in problem.processes:
-        mark(process.effects)
-    for event in problem.events:
-        mark(event.effects)
-    for effects in problem.timed_effects.values():
-        mark(effects)
-    return {f for f in problem.fluents if f not in modified}
-
 
 class _Grounder:
     def __init__(self, problem: Problem, undefined_numeric_default: Fraction | None = None):
-        self.problem = problem
-        self.undefined_numeric_default = undefined_numeric_default
+        # work on a copy: missing initial values are filled in below
+        self.problem = problem = problem.clone()
         env = problem.environment
         self.em = env.expression_manager
-        self.substituter = env.substituter
-        self.simplifier = env.simplifier
-        self.static_fluents = compute_static_fluents(problem)
-        self.static_values: dict[FNode, FNode] = {}
-        self.initial_true: set[FNode] = set()
-        self.initial_values: dict[FNode, Fraction] = {}
-        for fluent_exp, value in problem.initial_values.items():
-            if fluent_exp.fluent() in self.static_fluents:
-                self.static_values[fluent_exp] = value
-            elif fluent_exp.fluent().type.is_bool_type():
-                if value.is_true():
-                    self.initial_true.add(fluent_exp)
-            else:
-                self.initial_values[fluent_exp] = to_fraction(value.constant_value())
+        self._define_missing_values(undefined_numeric_default)
+        self.static_fluents = problem.get_static_fluents()
+        self.helper = GrounderHelper(problem)  # its simplifier folds static fluents
+        self.quantifiers = ExpressionQuantifiersRemover(env)
+        self.fluents = env.free_vars_extractor.get
         self.next_id = 0
+
+    def _define_missing_values(self, numeric_default: Fraction | None) -> None:
+        """Boolean fluents default to false, numeric ones to ``numeric_default`` if given."""
+        for fluent in self.problem.fluents:
+            if self.problem.fluents_defaults.get(fluent) is not None:
+                continue
+            if fluent.type.is_bool_type():
+                value = self.em.FALSE()
+            elif numeric_default is None:
+                continue
+            elif fluent.type.is_int_type():
+                value = self.em.Int(int(numeric_default))
+            else:
+                value = self.em.Real(numeric_default)
+            for fluent_exp in get_all_fluent_exp(self.problem, fluent):
+                if self.problem.initial_value(fluent_exp) is None:
+                    self.problem.set_initial_value(fluent_exp, value)
 
     # -- helpers ---------------------------------------------------------
 
@@ -265,84 +200,72 @@ class _Grounder:
         self.next_id += 1
         return self.next_id - 1
 
-    def resolve(self, expr: FNode, subs: dict[FNode, FNode]) -> FNode:
-        """Instantiate parameters, replace static fluents and simplify."""
-        expr = self.substituter.substitute(expr, subs)
-        expr = self.substituter.substitute(expr, self.static_values)
-        expr = self.simplifier.simplify(expr)
-        if any(f.fluent() in self.static_fluents for f in collect_fluents(expr)):
-            # a static fluent without an initial value survived simplification
-            self._default_undefined_statics(expr)
-            expr = self.substituter.substitute(expr, self.static_values)
-            expr = self.simplifier.simplify(expr)
-        return expr
-
-    def _default_undefined_statics(self, expr: FNode) -> None:
-        """Static fluents without an initial value get the default, or are an error."""
-        for fluent_exp in collect_fluents(expr):
-            if fluent_exp.fluent() not in self.static_fluents:
-                continue
-            if fluent_exp.fluent().type.is_bool_type():
-                self.static_values[fluent_exp] = self.em.FALSE()
-            elif self.undefined_numeric_default is not None:
-                self.static_values[fluent_exp] = self.em.Real(self.undefined_numeric_default)
-            else:
+    def resolve(self, expr: FNode, subs: dict) -> FNode:
+        """Instantiate parameters, expand quantifiers, fold static fluents and simplify."""
+        expr = self.quantifiers.remove_quantifiers(expr.substitute(subs), self.problem)
+        expr = self.helper.simplifier.simplify(expr)
+        for fluent_exp in self.fluents(expr):
+            if fluent_exp.fluent() in self.static_fluents:
                 raise UnsupportedFeatureError(
                     f"static fluent {fluent_exp} has no value in the initial state "
                     "(use undefined_numeric_default to give it one)"
                 )
+        return expr
 
-    def conditions(self, exprs: Iterable[FNode], subs: dict[FNode, FNode]) -> list[FNode] | None:
+    def conditions(self, exprs: Iterable[FNode], subs: dict) -> list[FNode] | None:
         """Ground conditions; ``None`` when one of them is statically false."""
-        out: list[FNode] = []
-        for expr in exprs:
-            for conjunct in flatten_conjunction(self.resolve(expr, subs)):
-                if conjunct.is_false():
-                    return None
-                out.append(conjunct)
-        return out
+        conjuncts = split_all_ands([self.resolve(expr, subs) for expr in exprs])
+        if any(c.is_false() for c in conjuncts):
+            return None
+        return [c for c in conjuncts if not c.is_true()]
 
-    def effect(self, effect: Effect, subs: dict[FNode, FNode], where: str) -> GroundEffect:
+    def effect(self, effect: Effect, subs: dict, where: str) -> GroundEffect:
         if effect.is_conditional():
             raise UnsupportedFeatureError(f"conditional effects are not supported ({where})")
         if effect.is_forall():
             raise UnsupportedFeatureError(
                 f"universally quantified effects are not supported ({where})"
             )
-        fluent_exp = self.simplifier.simplify(self.substituter.substitute(effect.fluent, subs))
-        value = self.resolve(effect.value, subs)
-        return GroundEffect(fluent_exp, effect.kind, value)
+        return GroundEffect(
+            effect.fluent.substitute(subs), effect.kind, self.resolve(effect.value, subs)
+        )
 
-    def bindings(self, parameters) -> Iterator[tuple[tuple[str, ...], dict[FNode, FNode]]]:
-        domains = [list(self.problem.objects(p.type)) for p in parameters]
-        for objects in itertools.product(*domains):
-            names = tuple(o.name for o in objects)
-            subs = {
-                self.em.ParameterExp(p): self.em.ObjectExp(o)
-                for p, o in zip(parameters, objects, strict=True)
-            }
-            yield names, subs
+    def bindings(self, operator) -> Iterator[tuple[tuple[str, ...], dict]]:
+        """The argument names and parameter substitution of every instance of ``operator``."""
+        for objects in self.helper.get_possible_parameters(operator):
+            yield (
+                tuple(str(o) for o in objects),
+                dict(zip(operator.parameters, objects, strict=True)),
+            )
 
     # -- operators -------------------------------------------------------
 
-    def ground_action(self, action: InstantaneousAction) -> Iterator[GroundAction]:
-        for names, subs in self.bindings(action.parameters):
-            pre = self.conditions(action.preconditions, subs)
+    def ground_simple(self, operator, cls: type[GroundAction]) -> Iterator[GroundAction]:
+        """Instances of an instantaneous action, a process or an event."""
+        for names, subs in self.bindings(operator):
+            pre = self.conditions(operator.preconditions, subs)
             if pre is None:
                 continue
-            effects = [self.effect(e, subs, action.name) for e in action.effects]
-            yield GroundAction(self.new_id(), action.name, names, pre, effects)
+            effects = [self.effect(e, subs, operator.name) for e in operator.effects]
+            for e in effects:
+                if cls is GroundProcess and not e.is_continuous:
+                    raise UnsupportedFeatureError(
+                        f"process {operator.name} has a discrete effect on {e.fluent}"
+                    )
+                if cls is GroundEvent and e.is_continuous:
+                    raise UnsupportedFeatureError(
+                        f"event {operator.name} has a continuous effect on {e.fluent}"
+                    )
+            yield cls(self.new_id(), operator.name, names, pre, effects)
 
     def ground_durative(self, action: DurativeAction) -> Iterator[GroundDurativeAction]:
-        for names, subs in self.bindings(action.parameters):
-            lower = self.resolve(action.duration.lower, subs)
-            upper = self.resolve(action.duration.upper, subs)
+        for names, subs in self.bindings(action):
             op = GroundDurativeAction(
                 self.new_id(),
                 action.name,
                 names,
-                lower,
-                upper,
+                self.resolve(action.duration.lower, subs),
+                self.resolve(action.duration.upper, subs),
                 action.duration.is_left_open(),
                 action.duration.is_right_open(),
             )
@@ -381,52 +304,20 @@ class _Grounder:
                     raise UnsupportedFeatureError(
                         f"continuous effects must span the whole action ({action.name})"
                     )
-                for e in effects:
-                    ground = self.effect(e, subs, action.name)
-                    if not ground.is_continuous:
-                        raise UnsupportedFeatureError(
-                            f"unexpected effect kind {ground.kind} in continuous effects"
-                        )
-                    op.continuous_effects.append(ground)
+                op.continuous_effects.extend(self.effect(e, subs, action.name) for e in effects)
             yield op
-
-    def ground_process(self, process: Process) -> Iterator[GroundProcess]:
-        for names, subs in self.bindings(process.parameters):
-            pre = self.conditions(process.preconditions, subs)
-            if pre is None:
-                continue
-            effects = [self.effect(e, subs, process.name) for e in process.effects]
-            for e in effects:
-                if not e.is_continuous:
-                    raise UnsupportedFeatureError(
-                        f"process {process.name} has a discrete effect on {e.fluent}"
-                    )
-            yield GroundProcess(self.new_id(), process.name, names, pre, effects)
-
-    def ground_event(self, event: Event) -> Iterator[GroundEvent]:
-        for names, subs in self.bindings(event.parameters):
-            pre = self.conditions(event.preconditions, subs)
-            if pre is None:
-                continue
-            effects = [self.effect(e, subs, event.name) for e in event.effects]
-            for e in effects:
-                if e.is_continuous:
-                    raise UnsupportedFeatureError(
-                        f"event {event.name} has a continuous effect on {e.fluent}"
-                    )
-            yield GroundEvent(self.new_id(), event.name, names, pre, effects)
 
     def ground_tils(self) -> list[GroundTIL]:
         by_time: dict[Fraction, list[GroundEffect]] = {}
         for timing, effects in self.problem.timed_effects.items():
             if timing.is_from_end():
                 raise UnsupportedFeatureError("timed effects relative to the end are not supported")
-            time = to_fraction(timing.delay)
+            time = Fraction(timing.delay)
             if time < 0:
                 raise UnsupportedFeatureError(f"timed initial literal at negative time {time}")
             for e in effects:
                 ground = self.effect(e, {}, f"timed initial literal at {time}")
-                if ground.kind not in (EffectKind.ASSIGN,):
+                if ground.kind != EffectKind.ASSIGN:
                     raise UnsupportedFeatureError(
                         "timed initial effects must be literals or assignments"
                     )
@@ -451,59 +342,36 @@ class _Grounder:
         durative: list[GroundDurativeAction] = []
         for action in problem.actions:
             if isinstance(action, InstantaneousAction):
-                actions.extend(self.ground_action(action))
+                actions.extend(self.ground_simple(action, GroundAction))
             elif isinstance(action, DurativeAction):
                 durative.extend(self.ground_durative(action))
             else:
                 raise UnsupportedFeatureError(f"unsupported action type {type(action).__name__}")
-        processes = [g for p in problem.processes for g in self.ground_process(p)]
-        events = [g for e in problem.events for g in self.ground_event(e)]
+        processes = [g for p in problem.processes for g in self.ground_simple(p, GroundProcess)]
+        events = [g for e in problem.events for g in self.ground_simple(e, GroundEvent)]
         tils = self.ground_tils()
         goals = self.conditions(problem.goals, {})
         if goals is None:
             goals = [self.em.FALSE()]
 
-        mentioned: set[FNode] = set(self.initial_true)
-        mentioned.update(self.initial_values)
-
-        def scan(exprs: Iterable[FNode]) -> None:
-            for expr in exprs:
-                mentioned.update(collect_fluents(expr))
-
-        def scan_effects(effects: Iterable[GroundEffect]) -> None:
-            for e in effects:
-                mentioned.add(e.fluent)
-                mentioned.update(collect_fluents(e.value))
-
-        scan(goals)
-        for a in actions:
-            scan(a.preconditions)
-            scan_effects(a.effects)
-        for d in durative:
-            scan([d.duration_lower, d.duration_upper])
-            scan(d.start_conditions)
-            scan(d.overall_conditions)
-            scan(d.end_conditions)
-            scan_effects(d.start_effects)
-            scan_effects(d.end_effects)
-            scan_effects(d.continuous_effects)
-        for p in processes:
-            scan(p.preconditions)
-            scan_effects(p.effects)
-        for ev in events:
-            scan(ev.preconditions)
-            scan_effects(ev.effects)
-        for til in tils:
-            scan_effects(til.effects)
+        # the state variables are the fluents something still reads or writes
+        mentioned: set[FNode] = set()
+        for goal in goals:
+            mentioned |= self.fluents(goal)
+        for op in (*actions, *durative, *processes, *events):
+            for expr in op.reads:
+                mentioned |= self.fluents(expr)
+        for effect in (e for op in (*actions, *durative, *processes, *events) for e in op.writes):
+            mentioned |= {effect.fluent} | self.fluents(effect.value)
+        for effect in (e for til in tils for e in til.effects):
+            mentioned |= {effect.fluent} | self.fluents(effect.value)
 
         ordered = sorted(mentioned, key=str)
-        literals = [f for f in ordered if f.fluent().type.is_bool_type()]
-        functions = [f for f in ordered if not f.fluent().type.is_bool_type()]
-        undefined = [f for f in functions if f not in self.initial_values]
-        if undefined and self.undefined_numeric_default is not None:
-            for f in undefined:
-                self.initial_values[f] = self.undefined_numeric_default
-        elif undefined:
+        literals = [f for f in ordered if f.type.is_bool_type()]
+        functions = [f for f in ordered if not f.type.is_bool_type()]
+        initial = {f: problem.initial_value(f) for f in ordered}
+        undefined = [f for f in functions if initial[f] is None]
+        if undefined:
             names = ", ".join(str(f) for f in undefined)
             warnings.warn(
                 f"numeric fluents without an initial value are left unconstrained: {names}",
@@ -515,9 +383,12 @@ class _Grounder:
             functions=functions,
             literal_index={f: i for i, f in enumerate(literals)},
             function_index={f: i for i, f in enumerate(functions)},
-            initial_true=self.initial_true,
-            initial_values=self.initial_values,
-            static_values=self.static_values,
+            initial_true={f for f in literals if initial[f].is_true()},
+            initial_values={
+                f: Fraction(initial[f].constant_value())
+                for f in functions
+                if initial[f] is not None
+            },
             goals=goals,
             actions=actions,
             durative_actions=durative,

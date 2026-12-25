@@ -9,7 +9,6 @@ from fractions import Fraction
 
 from .errors import PySMTPlanError
 from .options import PlannerOptions
-from .plan import format_number
 from .planner import Planner
 
 
@@ -143,15 +142,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No plan found in {upper} happenings")
         return 1
 
-    plan = result.plan
-    text = plan.to_pddl()
-    print(text)
+    text = planner.format_plan(result.plan)
+    print(text, end="")
     if args.output:
         with open(args.output, "w") as handle:
-            handle.write(text + "\n")
+            handle.write(text)
     if args.debug:
-        for happening in plan.trace:
-            print(f"--- happening {happening.index} at {format_number(happening.time)}")
+        for happening in result.trace:
+            print(f"--- happening {happening.index} at {float(happening.time):g}")
             if happening.events:
                 print("  events:  ", ", ".join(happening.events))
             if happening.running:
@@ -161,11 +159,9 @@ def main(argv: list[str] | None = None) -> int:
             print("  literals:", ", ".join(happening.literals) or "-")
             print(
                 "  values:  ",
-                ", ".join(f"{name}={format_number(v)}" for name, v in happening.values) or "-",
+                ", ".join(f"{name}={float(v):g}" for name, v in happening.values) or "-",
             )
     if args.verbose:
-        print(
-            f"; happenings: {plan.happenings}, makespan: {format_number(plan.makespan)}",
-            file=sys.stderr,
-        )
+        makespan = max((t + (d or 0) for t, _, d in result.plan.timed_actions), default=0)
+        print(f"; happenings: {result.happenings}, makespan: {float(makespan):g}", file=sys.stderr)
     return 0

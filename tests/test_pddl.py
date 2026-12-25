@@ -8,15 +8,22 @@ from pysmtplan.pddl import (
     normalize_domain_text,
     reorder_domain_structures,
     rewrite_single_bound_durations,
-    strip_comments,
 )
 
 from .conftest import BENCHMARKS
 
 
-def test_strip_comments_and_line_endings():
-    text = "(define (domain d)\r\n ; comment (with parens)\r\n (:predicates (p)) ; trailing\r\n)"
-    assert strip_comments(text) == "(define (domain d)\n \n (:predicates (p)) \n)"
+def test_comments_and_line_endings_do_not_confuse_the_reordering():
+    text = (
+        "(define (domain d)\r\n ; comment (with an open paren\r\n (:predicates (p))\r\n"
+        " (:event e :parameters () :precondition (p) :effect (not (p))) ; trailing )\r\n"
+        " (:action a :parameters () :precondition (p) ; inside (\r\n :effect (not (p)))\r\n)"
+    )
+    keywords = re.findall(r"\(:([a-z-]+)", reorder_domain_structures(text))
+    assert keywords == ["predicates", "action", "event"]
+    assert load_problem_from_strings(
+        text, "(define (problem p) (:domain d) (:init (p)) (:goal (p)))"
+    ).events
 
 
 def test_collapse_variable_spaces():

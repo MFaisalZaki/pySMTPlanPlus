@@ -31,7 +31,7 @@ def test_static_fluents_are_folded_and_inapplicable_operators_dropped():
     labels = sorted(op.label for op in g.actions)
     assert labels == ["(move a b)", "(move b c)"]
     assert [str(f) for f in g.functions] == ["fuel"]
-    assert {str(k) for k in g.static_values} >= {"link(a, b)", "link(a, c)", "cost(a, b)"}
+    assert [str(f) for f in g.literals] == ["at(a)", "at(b)", "at(c)"]  # link is static
     move_ab = next(op for op in g.actions if op.label == "(move a b)")
     assert [str(c) for c in move_ab.preconditions] == ["at(a)", "(2 <= fuel)"]
     effect = next(e for e in move_ab.effects if not e.is_boolean)

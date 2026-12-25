@@ -13,7 +13,10 @@ system and the z3 C++ API) it is built entirely on actively maintained Python li
 
 | Concern | Original SMTPlan+ | pysmtplan |
 | --- | --- | --- |
-| PDDL+ parsing and grounding support | VAL parser + TIM | [unified-planning](https://github.com/aiplan4eu/unified-planning) `PDDLReader` (processes, events, `#t` effects) |
+| PDDL+ parsing | VAL parser | [unified-planning](https://github.com/aiplan4eu/unified-planning) `PDDLReader` (processes, events, `#t` effects) |
+| Grounding and static analysis | VAL instantiation + TIM | unified-planning `GrounderHelper`, `Simplifier`, `ExpressionQuantifiersRemover`, `FreeVarsExtractor` |
+| Expression translation | hand-written visitors | unified-planning `DagWalker` |
+| Plans | text | unified-planning `TimeTriggeredPlan`, written by `PDDLWriter` |
 | Integration of continuous change | Piranha | [sympy](https://www.sympy.org) |
 | SMT solving | z3 (C++), `qfnra-nlsat` tactic | [z3-solver](https://github.com/Z3Prover/z3), default solver with `qfnra-nlsat` fallback |
 
@@ -23,8 +26,8 @@ system and the z3 C++ API) it is built entirely on actively maintained Python li
 pip install .            # or: pip install -e ".[dev]" for development
 ```
 
-Python 3.10 or newer is required. The dependencies (`unified-planning`, `sympy`, `z3-solver`)
-are pulled in automatically.
+Python 3.10 or newer is required. The dependencies (`unified-planning`, `pyparsing`, `sympy`,
+`z3-solver`) are pulled in automatically.
 
 ## Usage
 
@@ -56,13 +59,14 @@ Example:
 
 ```bash
 $ pysmtplan benchmarks/car_nodrag/car_domain_nodrag.pddl benchmarks/car_nodrag/car_prob01.pddl -u 10
-0.0: (accelerate)
-1.0: (decelerate)
-31.0: (decelerate)
-32.0: (stop)
+0: (accelerate)
+1: (decelerate)
+31: (decelerate)
+32: (stop)
 ```
 
-Durative actions are printed as `time: (action args) [duration]`, the format accepted by VAL.
+Plans are written by unified-planning's `PDDLWriter`: one `time: (action args)` line per action,
+followed by `[duration]` for durative actions.
 The exit status is `0` when a plan was found, `1` when no plan exists within the bound, `2` on
 an input error and `3` on a timeout.
 
@@ -74,10 +78,15 @@ from pysmtplan import Planner, PlannerOptions
 planner = Planner.from_files("domain.pddl", "problem.pddl", PlannerOptions(upper_bound=10))
 result = planner.solve()
 if result.plan:
-    print(result.plan.to_pddl())
-    for step in result.plan.steps:
-        print(step.time, step.name, step.parameters, step.duration)
+    print(planner.format_plan(result.plan))
+    for start, action, duration in result.plan.timed_actions:
+        print(start, action.action.name, action.actual_parameters, duration)
 ```
+
+`result.plan` is a `unified_planning.plans.TimeTriggeredPlan` over the actions of the problem,
+so it can be passed on to anything else that works with unified-planning plans.
+`result.happenings` is the number of happenings of the encoding the plan was found in and, with
+`PlannerOptions(debug=True)`, `result.trace` holds the state at each of them.
 
 `Planner` also accepts a `unified_planning.model.Problem` directly, so problems can be built
 programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` happenings.
@@ -86,19 +95,22 @@ programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` ha
 
 1. **Parsing** (`pysmtplan.pddl`): the files are read with unified-planning's `PDDLReader`.
    Its grammar is stricter than VAL's, so a small, purely syntactic normalisation pass runs
-   first: CRLF line endings and comments are removed, `? g` becomes `?g`, a single-bound
+   first, with the s-expressions matched by pyparsing: `? g` becomes `?g`, a single-bound
    `(<= ?duration e)` becomes `(and (>= ?duration 0) (<= ?duration e))`, and top-level domain
    structures are reordered so that actions precede `:process` and `:event` blocks. Disable it
    with `--no-normalize` / `PlannerOptions(normalize_pddl=False)`.
-2. **Grounding** (`pysmtplan.grounding`): unified-planning's own grounder refuses processes and
-   events, so operators are instantiated with its expression substituter. Fluents that nothing
-   ever modifies are folded into constants and operators whose conditions become `false` are
+2. **Grounding** (`pysmtplan.grounding`): unified-planning's `Grounder` compiler does not handle
+   processes, events or continuous effects, so operators are instantiated here from the pieces
+   it is made of. `GrounderHelper` enumerates the parameter bindings, its simplifier folds the
+   fluents that nothing ever modifies into constants, `ExpressionQuantifiersRemover` expands
+   quantified conditions over the objects and operators whose conditions become `false` are
    dropped, like VAL's `filterOps` in the original.
 3. **Algebra** (`pysmtplan.algebra`): for every numeric fluent with continuous effects and every
    combination of operators that may be running during an interval, the derivative is
    integrated symbolically with sympy, after substituting the flows of the fluents it depends
-   on (so `dd/dt = v`, `dv/dt = a` yields `d0 + v0·t + a·t²/2`). Cyclic dependencies such as
-   `dx/dt = x` are not polynomial in time and are rejected, as in the original.
+   on (so `dd/dt = v`, `dv/dt = a` yields `d0 + v0·t + a·t²/2`). The fluents are ordered with
+   the standard library's `graphlib`; cyclic dependencies such as `dx/dt = x` are not
+   polynomial in time and are rejected, as in the original.
 4. **Encoding** (`pysmtplan.encoder`): the happening-based encoding of the paper. Each
    happening `h` has a time `t[h]`, a gap `d[h]`, and `B` state layers (the cascade bound):
    events fire at layers `0..B-2`, actions read layer `B-2` and write layer `B-1`, and the
@@ -115,7 +127,10 @@ programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` ha
    is the same polynomial arithmetic in a linear number of terms. The two flow encodings are
    checked against each other in the test suite.
 5. **Search** (`pysmtplan.planner`): iterative deepening over the number of happenings, then
-   plan extraction from the z3 model.
+   extraction of a `TimeTriggeredPlan` from the z3 model.
+
+Expressions are translated to sympy and to z3 by one unified-planning `DagWalker`
+(`pysmtplan.expressions`) that writes arithmetic with Python operators, so both targets share it.
 
 ## Differences from the original
 

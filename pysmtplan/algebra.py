@@ -18,13 +18,15 @@ import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 
 import sympy
 from unified_planning.model import EffectKind, FNode
 
-from .errors import AlgebraError, UnsupportedFeatureError
-from .grounding import GroundProblem, to_fraction
+from .errors import AlgebraError
+from .expressions import ArithmeticConverter
+from .grounding import GroundProblem
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,23 @@ def _merge(a: Mapping[int, bool], b: Mapping[int, bool]) -> dict[int, bool] | No
     return merged
 
 
+class _SympyConverter(ArithmeticConverter):
+    """Numeric unified-planning expressions as sympy expressions over fluent symbols."""
+
+    def __init__(self, symbols: dict[FNode, sympy.Symbol]):
+        super().__init__()
+        self._symbols = symbols
+
+    def fluent(self, expression: FNode) -> sympy.Symbol:
+        try:
+            return self._symbols[expression]
+        except KeyError:
+            raise AlgebraError(f"{expression} is not a numeric fluent") from None
+
+    def number(self, value: Fraction) -> sympy.Rational:
+        return sympy.Rational(value.numerator, value.denominator)
+
+
 class Algebraist:
     """Computes the polynomial flows of every numeric fluent."""
 
@@ -64,6 +83,7 @@ class Algebraist:
         self.indicators: dict[int, sympy.Symbol] = {}
         self._indicator_to_op: dict[sympy.Symbol, int] = {}
         self.sum_flows: dict[int, sympy.Expr] = {}
+        self._converter = _SympyConverter(dict(zip(ground.functions, self.symbols, strict=True)))
         self._collect()
         self._integrate_all()
 
@@ -71,24 +91,7 @@ class Algebraist:
 
     def to_sympy(self, expr: FNode) -> sympy.Expr:
         """Translate a ground numeric expression to sympy."""
-        if expr.is_fluent_exp():
-            try:
-                return self.symbols[self.ground.function_index[expr]]
-            except KeyError as exc:
-                raise AlgebraError(f"{expr} is not a numeric fluent") from exc
-        if expr.is_int_constant() or expr.is_real_constant():
-            value = to_fraction(expr.constant_value())
-            return sympy.Rational(value.numerator, value.denominator)
-        args = [self.to_sympy(a) for a in expr.args]
-        if expr.is_plus():
-            return sympy.Add(*args)
-        if expr.is_minus():
-            return args[0] - args[1]
-        if expr.is_times():
-            return sympy.Mul(*args)
-        if expr.is_div():
-            return args[0] / args[1]
-        raise UnsupportedFeatureError(f"unsupported numeric expression {expr}")
+        return self._converter.convert(expr)
 
     def fluent_id(self, symbol: sympy.Symbol) -> int:
         return self._symbol_to_fid[symbol]
@@ -110,8 +113,7 @@ class Algebraist:
 
     def _collect(self) -> None:
         for op in itertools.chain(self.ground.durative_actions, self.ground.processes):
-            effects = op.continuous_effects if hasattr(op, "continuous_effects") else op.effects
-            for effect in effects:
+            for effect in op.continuous_effects:
                 fid = self.ground.function_index[effect.fluent]
                 derivative = self.to_sympy(effect.value)
                 if effect.kind == EffectKind.CONTINUOUS_DECREASE:
@@ -139,31 +141,16 @@ class Algebraist:
         return deps
 
     def _topological_order(self) -> list[int]:
-        order: list[int] = []
-        state: dict[int, int] = {}  # 0 unvisited, 1 in progress, 2 done
-
-        def visit(fid: int, stack: list[int]) -> None:
-            mark = state.get(fid, 0)
-            if mark == 2:
-                return
-            if mark == 1:
-                cycle = stack[stack.index(fid) :] + [fid]
-                names = " -> ".join(str(self.ground.functions[i]) for i in cycle)
-                raise AlgebraError(
-                    "continuous change is not polynomial in time because of the cyclic "
-                    f"dependency {names}; SMTPlan only supports polynomial dynamics"
-                )
-            state[fid] = 1
-            stack.append(fid)
-            for dep in sorted(self._dependencies(fid)):
-                visit(dep, stack)
-            stack.pop()
-            state[fid] = 2
-            order.append(fid)
-
-        for fid in sorted(self.contributions):
-            visit(fid, [])
-        return order
+        """The fluents with flows, each after the fluents its derivative depends on."""
+        graph = {fid: self._dependencies(fid) for fid in sorted(self.contributions)}
+        try:
+            return list(TopologicalSorter(graph).static_order())
+        except CycleError as exc:
+            names = " -> ".join(str(self.ground.functions[i]) for i in reversed(exc.args[1]))
+            raise AlgebraError(
+                "continuous change is not polynomial in time because of the cyclic "
+                f"dependency {names}; SMTPlan only supports polynomial dynamics"
+            ) from None
 
     def _integrate_all(self) -> None:
         for fid in self._topological_order():
@@ -254,26 +241,13 @@ class Algebraist:
         return cases
 
 
-def sympy_to_callable_terms(expr: sympy.Expr) -> list[tuple[Fraction, dict[sympy.Symbol, int]]]:
-    """Split an expanded polynomial into (coefficient, {symbol: exponent}) terms.
-
-    Used to translate sympy polynomials into solver expressions without
-    relying on the solver understanding sympy's tree.
-    """
-    expr = sympy.expand(expr)
-    terms: list[tuple[Fraction, dict[sympy.Symbol, int]]] = []
-    for term in sympy.Add.make_args(expr):
-        coeff = Fraction(1)
-        monomial: dict[sympy.Symbol, int] = {}
-        for factor in sympy.Mul.make_args(term):
-            if factor.is_Number:
-                rational = sympy.Rational(factor)
-                coeff *= Fraction(int(rational.p), int(rational.q))
-            elif factor.is_Symbol:
-                monomial[factor] = monomial.get(factor, 0) + 1
-            elif factor.is_Pow and factor.base.is_Symbol and factor.exp.is_Integer:
-                monomial[factor.base] = monomial.get(factor.base, 0) + int(factor.exp)
-            else:
-                raise AlgebraError(f"cannot translate polynomial factor {factor}")
-        terms.append((coeff, monomial))
-    return terms
+def polynomial_terms(expr: sympy.Expr) -> list[tuple[Fraction, dict[sympy.Symbol, int]]]:
+    """The (coefficient, {symbol: exponent}) terms of a polynomial with rational coefficients."""
+    try:
+        poly = sympy.Poly(expr, domain="QQ")
+    except sympy.PolynomialError as exc:
+        raise AlgebraError(f"cannot translate {expr}: {exc}") from exc
+    return [
+        (Fraction(coeff), {s: e for s, e in zip(poly.gens, exponents, strict=True) if e})
+        for exponents, coeff in poly.terms()
+    ]

@@ -7,22 +7,22 @@ import pytest
 from pysmtplan import Planner, PlannerOptions
 from pysmtplan.cli import main
 
-from .conftest import benchmark
+from .conftest import benchmark, steps
 
 
 def _solve(group, domain, problem, **options):
     planner = Planner.from_files(*benchmark(group, domain, problem), PlannerOptions(**options))
     result = planner.solve()
     assert result.plan is not None, "no plan found"
-    return result.plan
+    return steps(result.plan)
 
 
 def test_generator_linear_plan_is_valid():
     plan = _solve(
         "generator_linear", "gen_linear_domain.pddl", "gen_linear_prob01.pddl", upper_bound=6
     )
-    generate = [s for s in plan.steps if s.name == "generate"]
-    refuels = [s for s in plan.steps if s.name == "refuel"]
+    generate = [s for s in plan if s.name == "generate"]
+    refuels = [s for s in plan if s.name == "refuel"]
     assert len(generate) == 1 and refuels
     (gen,) = generate
     # simulate the piecewise linear fuel level and check the over-all conditions
@@ -47,10 +47,10 @@ def test_generator_linear_plan_is_valid():
 
 def test_car_plan_is_valid():
     plan = _solve("car_nodrag", "car_domain_nodrag.pddl", "car_prob01.pddl", upper_bound=6)
-    assert plan.steps[-1].name == "stop"
+    assert plan[-1].name == "stop"
     a = v = d = Fraction(0)
     now = Fraction(0)
-    for step in plan.steps:
+    for step in plan:
         dt = step.time - now
         d += v * dt + a * dt * dt / 2
         v += a * dt
@@ -70,7 +70,7 @@ def test_generator_events_plan_uses_the_tank():
     plan = _solve(
         "generator_events", "gen_events_domain.pddl", "gen_events_prob01.pddl", upper_bound=6
     )
-    names = [s.name for s in plan.steps]
+    names = [s.name for s in plan]
     assert "generate" in names and "refuel" in names
 
 
@@ -82,7 +82,7 @@ def test_nonlinear_generator():
         "gen_nonlinear_prob01.pddl",
         upper_bound=6,
     )
-    assert any(s.name == "refuel" for s in plan.steps)
+    assert any(s.name == "refuel" for s in plan)
 
 
 def test_cli_prints_a_plan(capsys):
@@ -91,7 +91,7 @@ def test_cli_prints_a_plan(capsys):
     )
     assert main([str(domain), str(problem), "-u", "6"]) == 0
     out = capsys.readouterr().out
-    assert "(generate gen) [1000.0]" in out
+    assert "(generate gen)[1000]" in out
 
 
 def test_cli_reports_missing_plan(capsys):

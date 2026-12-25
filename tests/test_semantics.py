@@ -2,9 +2,11 @@
 
 from fractions import Fraction
 
+import pytest
+
 from pysmtplan import UnsupportedFeatureError
 
-from .conftest import make_planner
+from .conftest import make_planner, steps
 
 CHAIN_DOMAIN = """
 (define (domain chain)
@@ -20,9 +22,9 @@ def test_reads_and_writes_are_separated_by_happenings():
     )
     result = planner.solve()
     assert result.plan is not None
-    assert result.plan.happenings == 2
-    assert [s.name for s in result.plan.steps] == ["a1", "a2"]
-    assert result.plan.steps[0].time < result.plan.steps[1].time
+    assert result.happenings == 2
+    assert [s.name for s in steps(result.plan)] == ["a1", "a2"]
+    assert steps(result.plan)[0].time < steps(result.plan)[1].time
 
 
 def test_unsolvable_problem_reports_no_plan():
@@ -49,10 +51,10 @@ def test_numeric_effects_are_not_lost_when_concurrent():
         "(define (problem n) (:domain numeric) (:init (= (x) 0)) (:goal (= (x) 8)))",
         upper_bound=4,
     )
-    plan = planner.plan()
-    assert plan is not None
-    assert [s.name for s in plan.steps] == ["inc", "inc"]
-    assert plan.happenings == 2  # two increases cannot share a happening
+    result = planner.solve()
+    assert result.plan is not None
+    assert [s.name for s in steps(result.plan)] == ["inc", "inc"]
+    assert result.happenings == 2  # two increases cannot share a happening
 
 
 DURATIVE_DOMAIN = """
@@ -72,13 +74,13 @@ def test_durative_action_effects_and_continuous_change():
         upper_bound=4,
         debug=True,
     )
-    plan = planner.plan()
-    assert plan is not None
-    assert plan.happenings == 2
-    (step,) = plan.steps
+    result = planner.solve()
+    assert result.plan is not None
+    assert result.happenings == 2
+    (step,) = steps(result.plan)
     assert step.name == "work" and step.duration == 5 and step.time == 0
-    assert plan.makespan == 5
-    values = dict(plan.trace[-1].values)
+    assert step.time + step.duration == 5
+    values = dict(result.trace[-1].values)
     assert values["level"] == 13
 
 
@@ -89,7 +91,7 @@ def test_over_all_condition_bounds_the_plan():
         "(define (problem d) (:domain dur) (:init (= (level) 12)) (:goal (and (done) (>= (level) 30))))",
         upper_bound=5,
     )
-    assert planner.plan() is None
+    assert planner.solve().plan is None
 
 
 TIL_DOMAIN = """
@@ -105,9 +107,9 @@ def test_timed_initial_literal_delays_the_action():
         "(define (problem t) (:domain til) (:init (at 5 (open))) (:goal (inside)))",
         upper_bound=4,
     )
-    plan = planner.plan()
-    assert plan is not None
-    (step,) = plan.steps
+    result = planner.solve()
+    assert result.plan is not None
+    (step,) = steps(result.plan)
     assert step.time == Fraction(5)
 
 
@@ -128,14 +130,14 @@ def test_event_fires_exactly_when_its_condition_becomes_true():
         upper_bound=4,
         debug=True,
     )
-    plan = planner.plan()
-    assert plan is not None
-    switch = plan.steps[0]
+    result = planner.solve()
+    assert result.plan is not None
+    switch = steps(result.plan)[0]
     assert switch.name == "switch"
-    fired = [t for t in plan.trace if t.events]
+    fired = [t for t in result.trace if t.events]
     assert len(fired) == 1
     assert fired[0].time - switch.time == 5  # x grows at rate 2 from 0 to 10
-    final = plan.trace[-1]
+    final = result.trace[-1]
     assert "full" in final.literals and "on" not in final.literals
     assert dict(final.values)["x"] == 10
 
@@ -154,20 +156,17 @@ def test_process_stops_when_its_precondition_fails():
         upper_bound=4,
         debug=True,
     )
-    plan = planner.plan()
-    assert plan is not None
-    assert dict(plan.trace[-1].values)["x"] == 4
-    assert plan.makespan == 0  # the instantaneous action starts the process at time 0
-    assert plan.trace[-1].time == 4
+    result = planner.solve()
+    assert result.plan is not None
+    assert dict(result.trace[-1].values)["x"] == 4
+    assert [s.time for s in steps(result.plan)] == [0]  # the action starts the process at time 0
+    assert result.trace[-1].time == 4
 
 
 def test_smt2_export_contains_the_goal():
     planner = make_planner(CHAIN_DOMAIN, "(define (problem c) (:domain chain) (:init) (:goal (q)))")
     text = planner.to_smt2(2)
     assert "(check-sat)" in text and "goal@2" in text
-
-
-import pytest  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -185,9 +184,9 @@ def test_flow_encodings_agree(domain, problem):
     traces = {}
     for encoding in ("sum", "cases"):
         planner = make_planner(domain, problem, upper_bound=4, debug=True, flow_encoding=encoding)
-        plan = planner.plan()
-        assert plan is not None
-        traces[encoding] = [(t.time, dict(t.values)) for t in plan.trace]
+        result = planner.solve()
+        assert result.plan is not None
+        traces[encoding] = [(t.time, dict(t.values)) for t in result.trace]
     assert traces["sum"] == traces["cases"]
 
 
@@ -208,15 +207,29 @@ def test_undefined_numeric_fluents_warn_or_take_the_default():
     problem = "(define (problem u) (:domain undef) (:init (= (x) 1) (= (k) 2)) (:goal (= (x) 1)))"
     with pytest.warns(UserWarning, match="unconstrained: y"):
         free = make_planner(UNDEFINED_DOMAIN, problem, upper_bound=2, debug=True)
-    plan = free.plan()
-    assert plan is not None and plan.happenings == 1
+    result = free.solve()
+    assert result.plan is not None and result.happenings == 1
     fixed = make_planner(
         UNDEFINED_DOMAIN, problem, upper_bound=2, debug=True, undefined_numeric_default=3
     )
-    plan = fixed.plan()
-    assert plan is not None and dict(plan.trace[0].values)["y"] == 3
+    result = fixed.solve()
+    assert result.plan is not None and dict(result.trace[0].values)["y"] == 3
     # with both x and the static k undefined, the default covers them too
     problem = "(define (problem u) (:domain undef) (:init) (:goal (= (x) 5)))"
     both = make_planner(UNDEFINED_DOMAIN, problem, upper_bound=3, undefined_numeric_default=5)
-    plan = both.plan()
-    assert plan is not None and plan.happenings == 1
+    result = both.solve()
+    assert result.plan is not None and result.happenings == 1
+
+
+def test_quantified_conditions_are_expanded_over_the_objects():
+    domain = """
+    (define (domain q) (:requirements :typing)
+      (:types t)
+      (:predicates (p ?x - t) (g))
+      (:action mark :parameters (?x - t) :precondition (not (p ?x)) :effect (p ?x))
+      (:action finish :parameters () :precondition (forall (?x - t) (p ?x)) :effect (g)))
+    """
+    problem = "(define (problem q1) (:domain q) (:objects o1 o2 - t) (:init) (:goal (g)))"
+    result = make_planner(domain, problem, upper_bound=4).solve()
+    assert sorted(s.name for s in steps(result.plan)) == ["finish", "mark", "mark"]
+    assert [str(a) for _, a, _ in result.plan.timed_actions][-1] == "finish"

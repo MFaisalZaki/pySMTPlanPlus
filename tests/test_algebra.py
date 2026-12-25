@@ -2,7 +2,7 @@ import pytest
 import sympy
 
 from pysmtplan import AlgebraError, load_problem, load_problem_from_strings
-from pysmtplan.algebra import Algebraist, sympy_to_callable_terms
+from pysmtplan.algebra import Algebraist, polynomial_terms
 from pysmtplan.grounding import ground
 
 from .conftest import benchmark
@@ -38,7 +38,7 @@ def test_linear_generator_enumerates_operator_combinations():
 
 
 def test_polynomial_terms_are_rational():
-    terms = sympy_to_callable_terms(sympy.Rational(1, 3) * sympy.Symbol("t") ** 2 + 2)
+    terms = polynomial_terms(sympy.Rational(1, 3) * sympy.Symbol("t") ** 2 + 2)
     assert sorted(str(c) for c, _ in terms) == ["1/3", "2"]
 
 

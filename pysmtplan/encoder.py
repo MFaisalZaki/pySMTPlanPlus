@@ -32,9 +32,12 @@ from fractions import Fraction
 
 import z3
 from unified_planning.model import EffectKind, FNode
+from unified_planning.model.operators import OperatorKind
+from unified_planning.model.walkers.generic import handles
 
-from .algebra import Algebraist, sympy_to_callable_terms
+from .algebra import Algebraist, polynomial_terms
 from .errors import UnsupportedFeatureError
+from .expressions import ArithmeticConverter
 from .grounding import (
     GroundAction,
     GroundDurativeAction,
@@ -42,14 +45,12 @@ from .grounding import (
     GroundEvent,
     GroundProblem,
     GroundProcess,
-    to_fraction,
 )
 from .options import PlannerOptions
 
-
-def real_val(value: object) -> z3.ArithRef:
-    fraction = to_fraction(value)
-    return z3.RealVal(f"{fraction.numerator}/{fraction.denominator}")
+# z3.And([]) and z3.Or([]) build applications without arguments, which z3
+# prints as the invalid SMT-LIB terms "and" and "or"; these two keep the
+# exported encoding well formed.
 
 
 def z3_or(args: list[z3.BoolRef]) -> z3.BoolRef:
@@ -103,12 +104,50 @@ def literal_polarities(expr: FNode, positive: bool = True) -> set[tuple[FNode, b
 
 def numeric_fluents(expr: FNode) -> set[FNode]:
     """Ground numeric fluents read by an expression."""
-    if expr.is_fluent_exp():
-        return set() if expr.fluent().type.is_bool_type() else {expr}
-    out: set[FNode] = set()
-    for arg in expr.args:
-        out |= numeric_fluents(arg)
-    return out
+    fluents = expr.environment.free_vars_extractor.get(expr)
+    return {f for f in fluents if not f.type.is_bool_type()}
+
+
+class _Z3Converter(ArithmeticConverter):
+    """Ground conditions and values as z3 terms over the state at happening ``h``, layer ``b``."""
+
+    def __init__(self, encoder: HappeningEncoder):
+        super().__init__()
+        self._enc = encoder
+
+    def fluent(self, expression: FNode, h: int, b: int) -> z3.ExprRef:
+        g = self._enc.g
+        if expression.type.is_bool_type():
+            return self._enc.lit[g.literal_index[expression]][h][b]
+        return self._enc.fn[g.function_index[expression]][h][b]
+
+    def number(self, value: Fraction) -> z3.ArithRef:
+        return z3.RealVal(value)
+
+    def walk_bool_constant(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return z3.BoolVal(expression.is_true())
+
+    def walk_and(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return z3_and(args)
+
+    def walk_or(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return z3_or(args)
+
+    def walk_not(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return z3.Not(args[0])
+
+    def walk_implies(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return z3.Implies(args[0], args[1])
+
+    def walk_le(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return args[0] <= args[1]
+
+    def walk_lt(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return args[0] < args[1]
+
+    @handles(OperatorKind.IFF, OperatorKind.EQUALS)
+    def walk_equal(self, expression: FNode, args: list, **kwargs) -> z3.BoolRef:
+        return args[0] == args[1]
 
 
 @dataclass
@@ -158,6 +197,7 @@ class HappeningEncoder:
         self._goal: z3.BoolRef | None = None
         self._goal_horizon = 0
         self._answered_by: z3.Solver = self.solver
+        self._converter = _Z3Converter(self)
         self._build_tables()
 
     # -- setup -----------------------------------------------------------
@@ -220,46 +260,13 @@ class HappeningEncoder:
 
     def expr(self, e: FNode, h: int, b: int) -> z3.ExprRef:
         """Translate a ground expression evaluated at happening ``h``, layer ``b``."""
-        if e.is_fluent_exp():
-            if e.fluent().type.is_bool_type():
-                return self.lit[self.g.literal_index[e]][h][b]
-            return self.fn[self.g.function_index[e]][h][b]
-        if e.is_bool_constant():
-            return z3.BoolVal(e.is_true())
-        if e.is_int_constant() or e.is_real_constant():
-            return real_val(e.constant_value())
-        args = [self.expr(a, h, b) for a in e.args]
-        if e.is_and():
-            return z3_and(args)
-        if e.is_or():
-            return z3_or(args)
-        if e.is_not():
-            return z3.Not(args[0])
-        if e.is_implies():
-            return z3.Implies(args[0], args[1])
-        if e.is_iff():
-            return args[0] == args[1]
-        if e.is_plus():
-            return z3.Sum(args) if len(args) > 1 else args[0]
-        if e.is_minus():
-            return args[0] - args[1]
-        if e.is_times():
-            return z3.Product(args) if len(args) > 1 else args[0]
-        if e.is_div():
-            return args[0] / args[1]
-        if e.is_le():
-            return args[0] <= args[1]
-        if e.is_lt():
-            return args[0] < args[1]
-        if e.is_equals():
-            return args[0] == args[1]
-        raise UnsupportedFeatureError(f"unsupported expression {e}")
+        return self._converter.convert(e, h=h, b=b)
 
     def conditions(self, conds: Iterable[FNode], h: int, b: int) -> z3.BoolRef:
         return z3_and([self.expr(c, h, b) for c in conds])
 
     def _term(self, coeff, monomial, h: int) -> z3.ArithRef:
-        factors: list[z3.ArithRef] = [real_val(coeff)]
+        factors: list[z3.ArithRef] = [z3.RealVal(coeff)]
         for symbol, exponent in monomial.items():
             if symbol is self.alg.t:
                 base = self.d[h]
@@ -271,17 +278,17 @@ class HappeningEncoder:
     @staticmethod
     def _sum(terms: list[z3.ArithRef]) -> z3.ArithRef:
         if not terms:
-            return real_val(0)
+            return z3.RealVal(0)
         return z3.Sum(terms) if len(terms) > 1 else terms[0]
 
     def flow_expr(self, polynomial, h: int) -> z3.ArithRef:
         """A flow polynomial over the interval starting at happening ``h``."""
-        return self._sum([self._term(c, m, h) for c, m in sympy_to_callable_terms(polynomial)])
+        return self._sum([self._term(c, m, h) for c, m in polynomial_terms(polynomial)])
 
     def guarded_flow_expr(self, polynomial, h: int) -> z3.ArithRef:
         """A guarded flow: terms with operator indicators become ``If(running, term, 0)``."""
         groups: dict[frozenset[int], list[z3.ArithRef]] = defaultdict(list)
-        for coeff, monomial in sympy_to_callable_terms(polynomial):
+        for coeff, monomial in polynomial_terms(polynomial):
             operators = frozenset(
                 self.alg.operator_id(s) for s in monomial if self.alg.is_indicator(s)
             )
@@ -292,7 +299,7 @@ class HappeningEncoder:
             value = self._sum(parts)
             if operators:
                 guard = z3_and([self.run[op][h] for op in sorted(operators)])
-                value = z3.If(guard, value, real_val(0))
+                value = z3.If(guard, value, z3.RealVal(0))
             terms.append(value)
         return self._sum(terms)
 
@@ -347,7 +354,7 @@ class HappeningEncoder:
         else:
             self.add(self.t[h] == self.t[h - 1] + self.d[h - 1])
             self.add(self.t[h] > self.t[h - 1])
-        self.add(self.d[h] >= real_val(self.opt.min_happening_gap))
+        self.add(self.d[h] >= z3.RealVal(self.opt.min_happening_gap))
 
     def _encode_initial_state(self) -> None:
         for i, lit in enumerate(self.g.literals):
@@ -355,12 +362,12 @@ class HappeningEncoder:
             self.add(var if lit in self.g.initial_true else z3.Not(var))
         for i, fn in enumerate(self.g.functions):
             if fn in self.g.initial_values:
-                self.add(self.fn[i][0][0] == real_val(self.g.initial_values[fn]))
+                self.add(self.fn[i][0][0] == z3.RealVal(self.g.initial_values[fn]))
 
     def _encode_tils(self, h: int) -> None:
         for til in self.g.tils:
             var = self.til[til.id][h]
-            time = real_val(til.time)
+            time = z3.RealVal(til.time)
             self.add(var == (self.t[h] == time))
             if h > 0:
                 # a happening must coincide with the TIL if the plan spans it
@@ -670,17 +677,11 @@ class HappeningEncoder:
         return text
 
 
-def model_value(model: z3.ModelRef, var: z3.ExprRef) -> Fraction | float | bool:
+def model_value(model: z3.ModelRef, var: z3.ExprRef) -> Fraction | bool:
     """Read a variable from a z3 model as a Python value."""
     value = model.eval(var, model_completion=True)
-    if z3.is_true(value):
-        return True
-    if z3.is_false(value):
-        return False
-    if z3.is_rational_value(value):
-        return Fraction(value.numerator_as_long(), value.denominator_as_long())
-    if z3.is_int_value(value):
-        return Fraction(value.as_long())
-    if z3.is_algebraic_value(value):
-        return float(value.as_decimal(15).rstrip("?"))
-    raise ValueError(f"unexpected model value {value}")
+    if z3.is_bool(value):
+        return z3.is_true(value)
+    if z3.is_algebraic_value(value):  # irrational: a 20 decimal digit approximation
+        value = value.approx(20)
+    return value.as_fraction()
