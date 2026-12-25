@@ -181,6 +181,7 @@ class HappeningEncoder:
         self.opt = options
         self.B = options.cascade_bound
         self.H = 0
+        self.timeout = options.solver_timeout  # seconds, of each call to the solver
         self.solver = self._make_solver()
         self.assertions = 0
 
@@ -211,15 +212,13 @@ class HappeningEncoder:
             solver = z3.Tactic("qfnra-nlsat").solver()
         else:
             solver = z3.Solver()
-        if self.opt.solver_timeout is not None:
-            solver.set("timeout", int(self.opt.solver_timeout * 1000))
         if self.opt.random_seed is not None:
             z3.set_param("smt.random_seed", self.opt.random_seed)
             z3.set_param("nlsat.seed", self.opt.random_seed)
         return solver
 
     def _build_tables(self) -> None:
-        """Index which operators add, delete or assign each fluent."""
+        """Index which operators add, delete or assign each fluent, and on what condition."""
         n_lit, n_fn = len(self.g.literals), len(self.g.functions)
         self.lit_start_add = [[] for _ in range(n_lit)]
         self.lit_start_del = [[] for _ in range(n_lit)]
@@ -238,9 +237,9 @@ class HappeningEncoder:
             for e in effects:
                 if e.is_boolean:
                     idx = self.g.literal_index[e.fluent]
-                    (add if e.is_add else delete)[idx].append(op_id)
+                    (add if e.is_add else delete)[idx].append((op_id, e.condition))
                 elif not e.is_continuous:
-                    assign[self.g.function_index[e.fluent]].append(op_id)
+                    assign[self.g.function_index[e.fluent]].append((op_id, e.condition))
 
         for a in self.g.actions:
             register(a.effects, a.id, self.lit_start_add, self.lit_start_del, self.fn_start_assign)
@@ -268,6 +267,18 @@ class HappeningEncoder:
 
     def conditions(self, conds: Iterable[FNode], h: int, b: int) -> z3.BoolRef:
         return z3_and([self.expr(c, h, b) for c in conds])
+
+    def value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
+        """The value of a state variable after that many happenings, 0 for the initial state."""
+        if fluent in self.g.literal_index:
+            layers = self.lit[self.g.literal_index[fluent]]
+        else:
+            layers = self.fn[self.g.function_index[fluent]]
+        return layers[happenings - 1][self.B - 1] if happenings else layers[0][0]
+
+    def _fires(self, trigger: z3.BoolRef, condition: FNode, h: int, b: int) -> z3.BoolRef:
+        """``trigger`` occurs with ``condition`` true at layer ``b``: the effect takes place."""
+        return trigger if condition.is_true() else z3.And(trigger, self.expr(condition, h, b))
 
     def _term(self, coeff, monomial, h: int) -> z3.ArithRef:
         factors: list[z3.ArithRef] = [z3.RealVal(coeff)]
@@ -328,7 +339,10 @@ class HappeningEncoder:
             self._encode_literal_support(h)
             self._encode_function_support(h)
             self._encode_function_flows(h)
-            self._encode_mutexes(h)
+            if self.opt.sequential:
+                self._encode_single_start(h)
+            if not self.opt.sequential or self.g.durative_actions:
+                self._encode_mutexes(h)
             self._encode_trajectory_constraints(h)
         self.H = max(self.H, H)
 
@@ -390,26 +404,42 @@ class HappeningEncoder:
     def _apply_effects(
         self, trigger: z3.BoolRef, effects: Iterable[GroundEffect], h: int, read: int, write: int
     ) -> None:
-        """``trigger`` at happening ``h`` applies ``effects`` from layer ``read`` to ``write``."""
+        """``trigger`` at happening ``h`` applies ``effects`` from layer ``read`` to ``write``.
+
+        The increases and decreases of one fluent add up; one may not take
+        place together with an assignment to it.
+        """
+        totals: dict[int, z3.ArithRef] = {}
+        assigned: dict[int, list[z3.BoolRef]] = defaultdict(list)
+        changed: dict[int, list[z3.BoolRef]] = defaultdict(list)
         for e in effects:
             if e.is_continuous:
                 continue
+            fires = self._fires(trigger, e.condition, h, read)
             if e.is_boolean:
                 target = self.lit[self.g.literal_index[e.fluent]][h][write]
-                self.add(z3.Implies(trigger, target if e.is_add else z3.Not(target)))
+                self.add(z3.Implies(fires, target if e.is_add else z3.Not(target)))
                 continue
             fid = self.g.function_index[e.fluent]
-            before = self.fn[fid][h][read]
-            after = self.fn[fid][h][write]
             value = self.expr(e.value, h, read)
             if e.kind == EffectKind.ASSIGN:
-                self.add(z3.Implies(trigger, after == value))
-            elif e.kind == EffectKind.INCREASE:
-                self.add(z3.Implies(trigger, after == before + value))
+                self.add(z3.Implies(fires, self.fn[fid][h][write] == value))
+                assigned[fid].append(fires)
+                continue
+            if not e.condition.is_true():
+                value = z3.If(fires, value, z3.RealVal(0))
+            total = totals.get(fid, self.fn[fid][h][read])
+            if e.kind == EffectKind.INCREASE:
+                totals[fid] = total + value
             elif e.kind == EffectKind.DECREASE:
-                self.add(z3.Implies(trigger, after == before - value))
+                totals[fid] = total - value
             else:
                 raise UnsupportedFeatureError(f"unsupported effect kind {e.kind}")
+            changed[fid].append(fires)
+        for fid, total in totals.items():
+            self.add(z3.Implies(z3_or(changed[fid]), self.fn[fid][h][write] == total))
+            if fid in assigned:
+                self.add(z3.Not(z3.And(z3_or(assigned[fid]), z3_or(changed[fid]))))
 
     # -- operators --------------------------------------------------------
 
@@ -490,26 +520,36 @@ class HappeningEncoder:
 
     # -- frame axioms -----------------------------------------------------
 
+    def _firing_events(self, table: list[tuple[int, FNode]], h: int, b: int) -> list[z3.BoolRef]:
+        """What of an effect table of the events takes place at layer ``b``."""
+        return [self._fires(self.ev[e][h][b], c, h, b) for e, c in table]
+
+    def _firing(
+        self, starts: list[tuple[int, FNode]], ends: list[tuple[int, FNode]], h: int
+    ) -> list[z3.BoolRef]:
+        """What of the start and end effect tables of the actions takes place."""
+        b = self.B - 2
+        return [self._fires(self.sta[op][h], c, h, b) for op, c in starts] + [
+            self._fires(self.end[op][h], c, h, b) for op, c in ends
+        ]
+
     def _encode_literal_support(self, h: int) -> None:
         """Constraints H1-H4 / P5-P6: explanatory frame axioms for literals."""
         for i in range(len(self.g.literals)):
             vars_h = self.lit[i][h]
             for b in range(1, self.B):
-                adders = [vars_h[b - 1]] + [self.ev[e][h][b - 1] for e in self.lit_event_add[i]]
-                deleters = [z3.Not(vars_h[b - 1])] + [
-                    self.ev[e][h][b - 1] for e in self.lit_event_del[i]
-                ]
+                adders = [vars_h[b - 1]] + self._firing_events(self.lit_event_add[i], h, b - 1)
+                deleters = [z3.Not(vars_h[b - 1])]
+                deleters += self._firing_events(self.lit_event_del[i], h, b - 1)
                 if b == self.B - 1:
-                    adders += [self.sta[op][h] for op in self.lit_start_add[i]]
-                    adders += [self.end[op][h] for op in self.lit_end_add[i]]
-                    deleters += [self.sta[op][h] for op in self.lit_start_del[i]]
-                    deleters += [self.end[op][h] for op in self.lit_end_del[i]]
+                    adders += self._firing(self.lit_start_add[i], self.lit_end_add[i], h)
+                    deleters += self._firing(self.lit_start_del[i], self.lit_end_del[i], h)
                 self.add(z3.Implies(vars_h[b], z3_or(adders)))
                 self.add(z3.Implies(z3.Not(vars_h[b]), z3_or(deleters)))
             if h > 0:
                 previous = self.lit[i][h - 1][self.B - 1]
-                adders = [previous] + [self.til[t][h] for t in self.lit_til_add[i]]
-                deleters = [z3.Not(previous)] + [self.til[t][h] for t in self.lit_til_del[i]]
+                adders = [previous] + [self.til[t][h] for t, _ in self.lit_til_add[i]]
+                deleters = [z3.Not(previous)] + [self.til[t][h] for t, _ in self.lit_til_del[i]]
                 self.add(z3.Implies(vars_h[0], z3_or(adders)))
                 self.add(z3.Implies(z3.Not(vars_h[0]), z3_or(deleters)))
 
@@ -518,10 +558,9 @@ class HappeningEncoder:
         for i in range(len(self.g.functions)):
             vars_h = self.fn[i][h]
             for b in range(1, self.B):
-                changers = [self.ev[e][h][b - 1] for e in self.fn_event_assign[i]]
+                changers = self._firing_events(self.fn_event_assign[i], h, b - 1)
                 if b == self.B - 1:
-                    changers += [self.sta[op][h] for op in self.fn_start_assign[i]]
-                    changers += [self.end[op][h] for op in self.fn_end_assign[i]]
+                    changers += self._firing(self.fn_start_assign[i], self.fn_end_assign[i], h)
                 self.add(z3_or(changers + [vars_h[b - 1] == vars_h[b]]))
 
     def _encode_function_flows(self, h: int) -> None:
@@ -531,7 +570,7 @@ class HappeningEncoder:
         for i in range(len(self.g.functions)):
             arrive = self.fn[i][h][0]
             leave = self.fn[i][h - 1][self.B - 1]
-            til_vars = [self.til[t][h] for t in self.fn_til_assign[i]]
+            til_vars = [self.til[t][h] for t, _ in self.fn_til_assign[i]]
             if not self.alg.has_flows(i):
                 self.add(z3_or([arrive == leave] + til_vars))
                 continue
@@ -571,17 +610,25 @@ class HappeningEncoder:
                 readers.append(r)
 
         def writer(op_id: int, var: z3.BoolRef, effects: Iterable[GroundEffect]) -> None:
-            w = _Writer(op_id, var)
+            by_condition: dict[FNode, _Writer] = {}
             for e in effects:
                 if e.is_continuous:
                     continue
+                if e.condition not in by_condition:
+                    fires = self._fires(var, e.condition, h, self.B - 2)
+                    by_condition[e.condition] = _Writer(op_id, fires)
+                    if not e.condition.is_true():
+                        # whether it takes place or not, the condition was read
+                        unless = e.condition.environment.expression_manager.Not(e.condition)
+                        reader(op_id, fires, [e.condition])
+                        reader(op_id, self._fires(var, unless, h, self.B - 2), [unless])
+                w = by_condition[e.condition]
                 if e.is_boolean:
                     (w.adds if e.is_add else w.deletes).add(lit_idx[e.fluent])
                 else:
                     w.functions.add(fn_idx[e.fluent])
                     w.reads |= {fn_idx[f] for f in numeric_fluents(e.value)}
-            if w.adds or w.deletes or w.functions:
-                writers.append(w)
+            writers.extend(by_condition.values())
 
         for a in self.g.actions:
             reader(a.id, self.sta[a.id][h], a.preconditions)
@@ -595,6 +642,12 @@ class HappeningEncoder:
             writer(d.id, self.sta[d.id][h], d.start_effects)
             writer(d.id, self.end[d.id][h], d.end_effects)
         return readers, writers
+
+    def _encode_single_start(self, h: int) -> None:
+        """At most one action starts at the happening."""
+        starts = [self.sta[op.id][h] for op in self.g.plan_operators]
+        if len(starts) > 1:
+            self.add(z3.AtMost(*starts, 1))
 
     def _encode_mutexes(self, h: int) -> None:
         """Two actions may not read and write the same fluent at one happening."""
@@ -702,6 +755,16 @@ class HappeningEncoder:
         self._goal, self._goal_horizon = goal, H
         return goal
 
+    def require(self, H: int, constraint: z3.BoolRef) -> None:
+        """Ask ``constraint`` of the plans with ``H`` happenings, and of no longer one."""
+        self.add(z3.Implies(self.goal_assumption(H), constraint))
+
+    def _ask(self, solver: z3.Solver, goal: z3.BoolRef) -> z3.CheckSatResult:
+        if self.timeout is not None:
+            solver.set("timeout", max(1, int(self.timeout * 1000)))
+        self._answered_by = solver
+        return solver.check(goal)
+
     def check(self, H: int | None = None) -> z3.CheckSatResult:
         """Check whether a plan with ``H`` happenings exists.
 
@@ -713,17 +776,13 @@ class HappeningEncoder:
         if H > self.H:
             self.encode(H)
         goal = self.goal_assumption(H)
-        self._answered_by = self.solver
-        result = self.solver.check(goal)
+        result = self._ask(self.solver, goal)
         if result == z3.unknown and self.opt.solver == "default":
             reason = self.solver.reason_unknown()
             if "timeout" not in reason and "canceled" not in reason:
                 fallback = z3.Tactic("qfnra-nlsat").solver()
-                if self.opt.solver_timeout is not None:
-                    fallback.set("timeout", int(self.opt.solver_timeout * 1000))
                 fallback.add(*self.solver.assertions())
-                self._answered_by = fallback
-                result = fallback.check(goal)
+                result = self._ask(fallback, goal)
         return result
 
     def reason_unknown(self) -> str:

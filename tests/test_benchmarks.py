@@ -46,7 +46,9 @@ def test_generator_linear_plan_is_valid():
 
 
 def test_car_plan_is_valid():
-    plan = _solve("car_nodrag", "car_domain_nodrag.pddl", "car_prob01.pddl", upper_bound=6)
+    # without a seed z3 now and then runs for minutes on this non-linear problem
+    options = {"upper_bound": 6, "random_seed": 2}
+    plan = _solve("car_nodrag", "car_domain_nodrag.pddl", "car_prob01.pddl", **options)
     assert plan[-1].name == "stop"
     a = v = d = Fraction(0)
     now = Fraction(0)

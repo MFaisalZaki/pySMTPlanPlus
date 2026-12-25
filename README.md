@@ -51,6 +51,7 @@ The options mirror the original binary:
 | `--epsilon E` | minimum gap between happenings (default `1/10`, as in the original) |
 | `--solver` | `default` (z3's general solver, falling back to `qfnra-nlsat` on *unknown*) or `qfnra-nlsat` (the tactic the original uses) |
 | `--flows` | `sum` (default, one guarded term per operator) or `cases` (the original's one implication per combination of running operators) |
+| `--sequential` | start at most one action at each happening |
 | `--undefined-numeric V` | give numeric fluents the problem leaves uninitialised the value `V` instead of leaving them unconstrained |
 | `--timeout S` | overall time limit in seconds |
 | `-o FILE` | also write the plan to `FILE` |
@@ -90,6 +91,31 @@ so it can be passed on to anything else that works with unified-planning plans.
 
 `Planner` also accepts a `unified_planning.model.Problem` directly, so problems can be built
 programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` happenings.
+
+#### More than one plan
+
+`solve_all` goes over the outcomes of a problem: the values that some ground fluents end on,
+together. Each plan it finds forbids its outcome to the next ones, until none is left within the
+upper bound.
+
+```python
+lit, alarm = problem.fluent("lit")(), problem.fluent("alarm")()
+for result in planner.solve_all([lit, alarm]):
+    print(planner.format_plan(result.plan))
+```
+
+#### Constraints of your own
+
+What PDDL3 has no word for can be stated in z3 over the variables of the encoding, with
+`Planner(problem, options, side_constraints=f)`. `f(encoder, H)` is called once for each number of
+happenings `H` and returns what a plan of that length must satisfy. `encoder.value(fluent, n)` is
+the value of a ground fluent after `n` happenings and `encoder.sta[a.id][h]` whether the ground
+action `a` of `planner.ground.actions` starts at happening `h`:
+
+```python
+def ends_with_a_new_x(encoder, H):  # the last happening changes x
+    return [encoder.value(x, H) != encoder.value(x, H - 1)]
+```
 
 ## How it works
 
@@ -134,6 +160,9 @@ programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` ha
    has held before"), which keeps the encoding linear in the number of states and incremental.
    What a plan still owes when it ends (`sometime`, `sometime-after`) is required together with
    the goal.
+   An effect under a condition takes place where its action does and the condition holds in the
+   state the action reads, so conditional effects cost no extra actions. As in PDDL, an add
+   wins over a delete of the same fluent; increases and decreases of one fluent add up.
 5. **Search** (`pysmtplan.planner`): iterative deepening over the number of happenings, then
    extraction of a `TimeTriggeredPlan` from the z3 model.
 
@@ -163,8 +192,8 @@ Expressions are translated to sympy and to z3 by one unified-planning `DagWalker
 
 ## Limitations
 
-* Conditional and universally quantified effects and timed goals are rejected with
-  `UnsupportedFeatureError`. Disjunctive and quantified conditions are fine.
+* Universally quantified effects, timed goals, and conditions on continuous effects or timed
+  initial literals are rejected with `UnsupportedFeatureError`. Disjunctive and quantified conditions are fine.
 * Trajectory constraints are checked on the states at the happenings, like over-all
   conditions, not at every instant of the continuous change between two happenings. A
   numeric `always` condition that is violated and restored strictly between two happenings

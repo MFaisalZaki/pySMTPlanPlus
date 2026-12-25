@@ -28,6 +28,8 @@ class PlannerOptions:
       encoder's one implication per combination of running operators.  The
       default solver works best with ``"sum"``, the nlsat tactic with
       ``"cases"``.
+    * ``sequential`` lets at most one action start at each happening, instead
+      of every set of actions that do not interfere.
     * ``undefined_numeric_default`` gives numeric fluents without an initial
       value this value instead of leaving them unconstrained (the original
       leaves them unconstrained, which is what ``None`` does).
@@ -40,6 +42,7 @@ class PlannerOptions:
     min_happening_gap: Fraction = Fraction(1, 10)
     solver: str = "default"
     flow_encoding: str = "sum"
+    sequential: bool = False
     undefined_numeric_default: Fraction | None = None
     solver_timeout: float | None = None
     time_limit: float | None = None

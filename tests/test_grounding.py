@@ -77,12 +77,13 @@ def test_processes_and_events():
     assert all(e.is_continuous for e in g.processes[0].effects)
 
 
-def test_conditional_effects_are_rejected():
+def test_quantified_effects_are_rejected():
     domain = """
-    (define (domain ce) (:requirements :conditional-effects)
-      (:predicates (p) (q) (r))
-      (:action a :parameters () :precondition (p) :effect (when (q) (r))))
+    (define (domain fe) (:requirements :typing :conditional-effects)
+      (:types thing)
+      (:predicates (p) (q ?t - thing))
+      (:action a :parameters () :precondition (p) :effect (forall (?t - thing) (q ?t))))
     """
-    problem = "(define (problem c1) (:domain ce) (:init (p) (q)) (:goal (r)))"
+    problem = "(define (problem f1) (:domain fe) (:objects t - thing) (:init (p)) (:goal (q t)))"
     with pytest.raises(UnsupportedFeatureError):
         ground(load_problem_from_strings(domain, problem))

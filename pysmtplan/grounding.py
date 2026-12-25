@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from unified_planning.engines.compilers import GrounderHelper
@@ -45,11 +45,13 @@ TRAJECTORY_OPERATORS = (
 
 @dataclass(frozen=True)
 class GroundEffect:
-    """A ground effect: a fluent, how it changes and the value expression."""
+    """A ground effect: a fluent, how it changes, the value expression and the
+    condition it takes place under (``true`` for an unconditional effect)."""
 
     fluent: FNode
     kind: EffectKind
     value: FNode
+    condition: FNode
 
     @property
     def is_boolean(self) -> bool:
@@ -229,16 +231,49 @@ class _Grounder:
             return None
         return [c for c in conjuncts if not c.is_true()]
 
-    def effect(self, effect: Effect, subs: dict, where: str) -> GroundEffect:
-        if effect.is_conditional():
+    def effects(self, effects: Iterable[Effect], subs: dict, where: str) -> list[GroundEffect]:
+        """The ground effects that take place together, but those that never do.
+
+        A boolean fluent is only ever added or deleted: assigning it an
+        expression is an add where the expression holds and a delete where it
+        does not. A delete gives way to an add of the same fluent, as in PDDL.
+        """
+        em = self.em
+        ground: list[GroundEffect] = []
+        adds: dict[FNode, list[FNode]] = {}
+        for effect in effects:
+            if effect.is_forall():
+                raise UnsupportedFeatureError(
+                    f"universally quantified effects are not supported ({where})"
+                )
+            fluent = effect.fluent.substitute(subs)
+            condition = self.resolve(effect.condition, subs)
+            value = self.resolve(effect.value, subs)
+            if not fluent.type.is_bool_type():
+                ground.append(GroundEffect(fluent, effect.kind, value, condition))
+                continue
+            when = em.And(condition, value).simplify()
+            unless = em.And(condition, em.Not(value)).simplify()
+            ground.append(GroundEffect(fluent, effect.kind, em.TRUE(), when))
+            ground.append(GroundEffect(fluent, effect.kind, em.FALSE(), unless))
+            adds.setdefault(fluent, []).append(when)
+        kept = []
+        for e in ground:
+            if e.is_delete:
+                left = em.And(e.condition, em.Not(em.Or(adds[e.fluent]))).simplify()
+                e = replace(e, condition=left)
+            if not e.condition.is_false():
+                kept.append(e)
+        return kept
+
+    def unconditional(
+        self, effects: Iterable[Effect], subs: dict, where: str
+    ) -> list[GroundEffect]:
+        """Ground effects of a kind that conditions are not supported for."""
+        ground = self.effects(effects, subs, where)
+        if not all(e.condition.is_true() for e in ground):
             raise UnsupportedFeatureError(f"conditional effects are not supported ({where})")
-        if effect.is_forall():
-            raise UnsupportedFeatureError(
-                f"universally quantified effects are not supported ({where})"
-            )
-        return GroundEffect(
-            effect.fluent.substitute(subs), effect.kind, self.resolve(effect.value, subs)
-        )
+        return ground
 
     def bindings(self, operator) -> Iterator[tuple[tuple[str, ...], dict]]:
         """The argument names and parameter substitution of every instance of ``operator``."""
@@ -256,7 +291,8 @@ class _Grounder:
             pre = self.conditions(operator.preconditions, subs)
             if pre is None:
                 continue
-            effects = [self.effect(e, subs, operator.name) for e in operator.effects]
+            ground_effects = self.unconditional if cls is GroundProcess else self.effects
+            effects = ground_effects(operator.effects, subs, operator.name)
             for e in effects:
                 if cls is GroundProcess and not e.is_continuous:
                     raise UnsupportedFeatureError(
@@ -308,13 +344,13 @@ class _Grounder:
                         f"effects with time delays are not supported ({action.name})"
                     )
                 target = op.start_effects if timing.is_from_start() else op.end_effects
-                target.extend(self.effect(e, subs, action.name) for e in effects)
+                target.extend(self.effects(effects, subs, action.name))
             for interval, effects in action.continuous_effects.items():
                 if not (interval.lower.is_from_start() and interval.upper.is_from_end()):
                     raise UnsupportedFeatureError(
                         f"continuous effects must span the whole action ({action.name})"
                     )
-                op.continuous_effects.extend(self.effect(e, subs, action.name) for e in effects)
+                op.continuous_effects.extend(self.unconditional(effects, subs, action.name))
             yield op
 
     def ground_tils(self) -> list[GroundTIL]:
@@ -325,8 +361,7 @@ class _Grounder:
             time = Fraction(timing.delay)
             if time < 0:
                 raise UnsupportedFeatureError(f"timed initial literal at negative time {time}")
-            for e in effects:
-                ground = self.effect(e, {}, f"timed initial literal at {time}")
+            for ground in self.unconditional(effects, {}, f"timed initial literal at {time}"):
                 if ground.kind != EffectKind.ASSIGN:
                     raise UnsupportedFeatureError(
                         "timed initial effects must be literals or assignments"
@@ -381,6 +416,7 @@ class _Grounder:
                 mentioned |= self.fluents(expr)
         for effect in (e for op in (*actions, *durative, *processes, *events) for e in op.writes):
             mentioned |= {effect.fluent} | self.fluents(effect.value)
+            mentioned |= self.fluents(effect.condition)
         for effect in (e for til in tils for e in til.effects):
             mentioned |= {effect.fluent} | self.fluents(effect.value)
 

@@ -81,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
         "original, one implication per combination of running operators",
     )
     parser.add_argument(
+        "--sequential",
+        action="store_true",
+        help="start at most one action at each happening",
+    )
+    parser.add_argument(
         "--undefined-numeric",
         type=Fraction,
         default=None,
@@ -115,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         min_happening_gap=args.epsilon,
         solver=args.solver,
         flow_encoding=args.flows,
+        sequential=args.sequential,
         undefined_numeric_default=args.undefined_numeric,
         time_limit=args.timeout,
         random_seed=args.seed,
