@@ -29,9 +29,18 @@ from unified_planning.model import (
     Problem,
 )
 from unified_planning.model.fluent import get_all_fluent_exp
+from unified_planning.model.operators import OperatorKind
 from unified_planning.model.walkers import ExpressionQuantifiersRemover
 
 from .errors import UnsupportedFeatureError
+
+TRAJECTORY_OPERATORS = (
+    OperatorKind.ALWAYS,
+    OperatorKind.SOMETIME,
+    OperatorKind.AT_MOST_ONCE,
+    OperatorKind.SOMETIME_BEFORE,
+    OperatorKind.SOMETIME_AFTER,
+)
 
 
 @dataclass(frozen=True)
@@ -151,6 +160,7 @@ class GroundProblem:
     initial_true: set[FNode]
     initial_values: dict[FNode, Fraction]
     goals: list[FNode]
+    constraints: list[FNode]
     actions: list[GroundAction]
     durative_actions: list[GroundDurativeAction]
     processes: list[GroundProcess]
@@ -324,14 +334,21 @@ class _Grounder:
                 by_time.setdefault(time, []).append(ground)
         return [GroundTIL(i, time, by_time[time]) for i, time in enumerate(sorted(by_time))]
 
+    def trajectory_constraints(self) -> list[FNode]:
+        """The PDDL3 trajectory constraints, one temporal operator over ground conditions each."""
+        resolved = [self.resolve(c, {}) for c in self.problem.trajectory_constraints]
+        constraints = [c for c in split_all_ands(resolved) if not c.is_true()]
+        for c in constraints:
+            if c.node_type not in TRAJECTORY_OPERATORS and not c.is_false():
+                raise UnsupportedFeatureError(f"unsupported trajectory constraint {c}")
+        return constraints
+
     # -- driver ----------------------------------------------------------
 
     def run(self) -> GroundProblem:
         problem = self.problem
         if problem.timed_goals:
             raise UnsupportedFeatureError("timed goals are not supported")
-        if problem.trajectory_constraints:
-            raise UnsupportedFeatureError("trajectory constraints are not supported")
         if problem.quality_metrics:
             warnings.warn(
                 "quality metrics are ignored: pysmtplan returns the first plan found",
@@ -353,11 +370,12 @@ class _Grounder:
         goals = self.conditions(problem.goals, {})
         if goals is None:
             goals = [self.em.FALSE()]
+        constraints = self.trajectory_constraints()
 
         # the state variables are the fluents something still reads or writes
         mentioned: set[FNode] = set()
-        for goal in goals:
-            mentioned |= self.fluents(goal)
+        for expr in (*goals, *constraints):
+            mentioned |= self.fluents(expr)
         for op in (*actions, *durative, *processes, *events):
             for expr in op.reads:
                 mentioned |= self.fluents(expr)
@@ -390,6 +408,7 @@ class _Grounder:
                 if initial[f] is not None
             },
             goals=goals,
+            constraints=constraints,
             actions=actions,
             durative_actions=durative,
             processes=processes,

@@ -233,3 +233,82 @@ def test_quantified_conditions_are_expanded_over_the_objects():
     result = make_planner(domain, problem, upper_bound=4).solve()
     assert sorted(s.name for s in steps(result.plan)) == ["finish", "mark", "mark"]
     assert [str(a) for _, a, _ in result.plan.timed_actions][-1] == "finish"
+
+
+TRAJECTORY_DOMAIN = """
+(define (domain traj) (:requirements :constraints)
+  (:predicates (p) (q) (r) (g))
+  (:action set-p :parameters () :precondition (not (p)) :effect (p))
+  (:action clear-p :parameters () :precondition (p) :effect (and (not (p)) (r)))
+  (:action set-q :parameters () :precondition () :effect (q))
+  (:action finish :parameters () :precondition () :effect (g)))
+"""
+
+
+def _trajectory(goal, constraints, **options):
+    problem = (
+        f"(define (problem t) (:domain traj) (:init) (:goal {goal}) (:constraints {constraints}))"
+    )
+    options.setdefault("upper_bound", 5)
+    plan = make_planner(TRAJECTORY_DOMAIN, problem, **options).solve().plan
+    return None if plan is None else steps(plan)
+
+
+def test_always_constraint_forbids_states():
+    assert _trajectory("(r)", "(always (not (q)))") is not None
+    assert _trajectory("(r)", "(always (not (p)))") is None  # r needs p to hold first
+
+
+def test_sometime_constraint_adds_an_obligation():
+    plan = _trajectory("(g)", "(sometime (q))")
+    assert sorted(s.name for s in plan) == ["finish", "set-q"]
+
+
+def test_sometime_before_needs_a_strictly_earlier_state():
+    plan = _trajectory("(g)", "(sometime-before (g) (q))")
+    assert [s.name for s in plan] == ["set-q", "finish"]
+    assert plan[0].time < plan[1].time
+
+
+def test_sometime_after_is_owed_at_the_end_of_the_plan():
+    plan = _trajectory("(p)", "(sometime-after (p) (q))")
+    assert sorted(s.name for s in plan) == ["set-p", "set-q"]
+    # q may come with p, but q going away again would leave the obligation open
+    plan = _trajectory("(g)", "(and (sometime (p)) (sometime-after (p) (r)))")
+    names = [s.name for s in plan]
+    assert names.index("set-p") < names.index("clear-p")
+
+
+def test_at_most_once_forbids_a_second_period():
+    # reaching (and (p) (r)) takes p, then not p (clear-p gives r), then p again
+    assert _trajectory("(and (p) (r))", "(sometime (r))") is not None
+    assert _trajectory("(and (p) (r))", "(at-most-once (p))") is None
+    assert _trajectory("(r)", "(at-most-once (p))") is not None
+
+
+@pytest.mark.parametrize("cascade", [2, 3])
+def test_trajectory_constraints_hold_for_every_cascade_bound(cascade):
+    plan = _trajectory(
+        "(g)", "(and (sometime-before (g) (q)) (sometime (r)))", cascade_bound=cascade
+    )
+    names = [s.name for s in plan]
+    assert names.index("set-q") < names.index("finish") and "clear-p" in names
+
+
+def test_trajectory_constraint_over_a_process():
+    domain = """
+    (define (domain heat) (:requirements :time :fluents :constraints)
+      (:predicates (on))
+      (:functions (temp))
+      (:action switch-on :parameters () :precondition (not (on)) :effect (on))
+      (:action switch-off :parameters () :precondition (on) :effect (not (on)))
+      (:process heating :parameters () :precondition (on) :effect (increase (temp) (* #t 2))))
+    """
+    problem = """
+    (define (problem h) (:domain heat) (:init (= (temp) 0)) (:goal (not (on)))
+      (:constraints (and (sometime (>= (temp) 10)) (always (<= (temp) 12)))))
+    """
+    result = make_planner(domain, problem, upper_bound=4, debug=True).solve()
+    on, off = steps(result.plan)
+    assert (on.name, off.name) == ("switch-on", "switch-off")
+    assert 5 <= off.time - on.time <= 6  # temp rises at rate 2 and must end in [10, 12]

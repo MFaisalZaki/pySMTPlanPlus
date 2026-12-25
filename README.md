@@ -5,7 +5,7 @@
 `pysmtplan` is a reimplementation of [SMTPlan+](https://github.com/KCL-Planning/SMTPlan)
 (Cashmore, Fox, Long and Magazzeni, *A Compilation of the Full PDDL+ Language into SMT*,
 ICAPS 2016). It plans for hybrid domains with durative actions, numeric fluents, continuous
-polynomial change, processes, events and timed initial literals by encoding a bounded number of
+polynomial change, processes, events, timed initial literals and PDDL3 trajectory constraints by encoding a bounded number of
 *happenings* into a non-linear real arithmetic SMT formula and asking z3 for a model.
 
 Instead of the C++ tool chain of the original (VAL's parser, the Piranha computer algebra
@@ -126,6 +126,14 @@ programmatically. `planner.to_smt2(H)` returns the SMT-LIB 2 encoding for `H` ha
    interval as its value before plus one `If(running, term, 0)` per group of operators, which
    is the same polynomial arithmetic in a linear number of terms. The two flow encodings are
    checked against each other in the test suite.
+   PDDL3 trajectory constraints (`:constraints` with `always`, `sometime`, `at-most-once`,
+   `sometime-before` and `sometime-after`, also under `forall`) are part of the encoding; the
+   original does not support them. They range over the state sequence of the plan, which is
+   every cascade layer of every happening in order. `always` is asserted on each state. The
+   others carry a memory along the sequence in auxiliary variables (for example "the condition
+   has held before"), which keeps the encoding linear in the number of states and incremental.
+   What a plan still owes when it ends (`sometime`, `sometime-after`) is required together with
+   the goal.
 5. **Search** (`pysmtplan.planner`): iterative deepening over the number of happenings, then
    extraction of a `TimeTriggeredPlan` from the z3 model.
 
@@ -155,8 +163,14 @@ Expressions are translated to sympy and to z3 by one unified-planning `DagWalker
 
 ## Limitations
 
-* Conditional and universally quantified effects, timed goals and trajectory constraints are
-  rejected with `UnsupportedFeatureError`. Disjunctive and quantified conditions are fine.
+* Conditional and universally quantified effects and timed goals are rejected with
+  `UnsupportedFeatureError`. Disjunctive and quantified conditions are fine.
+* Trajectory constraints are checked on the states at the happenings, like over-all
+  conditions, not at every instant of the continuous change between two happenings. A
+  numeric `always` condition that is violated and restored strictly between two happenings
+  is therefore not detected (this needs non-monotonic change or a disjunctive condition).
+  The timed operators of PDDL3 (`within`, `always-within`, `hold-during`, `hold-after`) and
+  preferences are not available: the unified-planning reader does not parse them.
 * `?duration` may appear in duration constraints but not inside effect expressions, and a
   duration constraint must be `=` or a two-sided interval (a lone `<=` bound is rewritten by
   the normaliser; a lone `>=` bound is not). Both are restrictions of the unified-planning

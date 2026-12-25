@@ -194,6 +194,10 @@ class HappeningEncoder:
         self.dur: dict[int, list[z3.ArithRef]] = {}
         self.ev: dict[int, list[list[z3.BoolRef]]] = {}
         self.til: dict[int, list[z3.BoolRef]] = {}
+        # trajectory constraints: the memory of each one after the last encoded
+        # state, and what each happening would owe if it were the last
+        self._memory: list[tuple[z3.BoolRef, ...]] = [() for _ in ground.constraints]
+        self._owed: list[list[z3.BoolRef]] = []
         self._goal: z3.BoolRef | None = None
         self._goal_horizon = 0
         self._answered_by: z3.Solver = self.solver
@@ -325,6 +329,7 @@ class HappeningEncoder:
             self._encode_function_support(h)
             self._encode_function_flows(h)
             self._encode_mutexes(h)
+            self._encode_trajectory_constraints(h)
         self.H = max(self.H, H)
 
     def _declare(self, h: int) -> None:
@@ -623,6 +628,65 @@ class HappeningEncoder:
             ):
                 exclude(w1.variable, w2.variable)
 
+    # -- trajectory constraints -------------------------------------------
+
+    def _remember(self, name: str, value: z3.BoolRef) -> z3.BoolRef:
+        """A fresh variable equal to ``value``, to carry a fact along the state sequence."""
+        var = z3.Bool(name)
+        self.add(var == value)
+        return var
+
+    def _encode_trajectory_constraints(self, h: int) -> None:
+        """PDDL3 trajectory constraints over the state sequence of the plan.
+
+        The sequence is every cascade layer of every happening, in order.
+        Each constraint keeps a memory of the states so far in auxiliary
+        variables, so the encoding is linear in the number of states and
+        stays valid when happenings are added; what must hold by the end of
+        the plan (``sometime``, ``sometime-after``) is collected in
+        ``_owed[h]`` and required together with the goal.
+        """
+        no = z3.BoolVal(False)
+        owed: list[z3.BoolRef] = []
+        for i, constraint in enumerate(self.g.constraints):
+            for b in range(self.B):
+                name = f"c{i}@{h}.{b}"
+                if constraint.is_false():
+                    self.add(no)
+                    continue
+                phi = self.expr(constraint.arg(0), h, b)
+                memory = self._memory[i]
+                if constraint.is_always():
+                    self.add(phi)
+                elif constraint.is_sometime():
+                    (seen,) = memory or (no,)
+                    self._memory[i] = (self._remember(name, z3.Or(seen, phi)),)
+                elif constraint.is_at_most_once():
+                    # once phi has held and stopped holding, it never holds again
+                    seen, over = memory or (no, no)
+                    self.add(z3.Implies(over, z3.Not(phi)))
+                    self._memory[i] = (
+                        self._remember(name, z3.Or(seen, phi)),
+                        self._remember(name + ".over", z3.Or(over, z3.And(seen, z3.Not(phi)))),
+                    )
+                elif constraint.is_sometime_before():
+                    # phi needs psi in a strictly earlier state
+                    (seen_psi,) = memory or (no,)
+                    self.add(z3.Implies(phi, seen_psi))
+                    psi = self.expr(constraint.arg(1), h, b)
+                    self._memory[i] = (self._remember(name, z3.Or(seen_psi, psi)),)
+                else:  # sometime-after: phi needs psi in the same or a later state
+                    (pending,) = memory or (no,)
+                    psi = self.expr(constraint.arg(1), h, b)
+                    self._memory[i] = (
+                        self._remember(name, z3.And(z3.Or(pending, phi), z3.Not(psi))),
+                    )
+            if constraint.is_sometime():
+                owed.append(self._memory[i][0])
+            elif constraint.is_sometime_after():
+                owed.append(z3.Not(self._memory[i][0]))
+        self._owed.append(owed)
+
     # -- goal and solving -------------------------------------------------
 
     def goal_assumption(self, H: int) -> z3.BoolRef:
@@ -632,6 +696,7 @@ class HappeningEncoder:
         last = H - 1
         parts = [self.expr(goal, last, self.B - 1) for goal in self.g.goals]
         parts += [z3.Not(self.run[d.id][last]) for d in self.g.durative_actions]
+        parts += self._owed[last]
         goal = z3.Bool(f"goal@{H}")
         self.add(z3.Implies(goal, z3_and(parts)))
         self._goal, self._goal_horizon = goal, H
