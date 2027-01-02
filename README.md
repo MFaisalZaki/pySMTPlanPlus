@@ -1,6 +1,6 @@
 # pysmtplan
 
-**PDDL+ planning through compilation to SMT**, from Python.
+**PDDL+ planning through compilation to SMT**, in Python.
 
 `pysmtplan` is a reimplementation of [SMTPlan+](https://github.com/KCL-Planning/SMTPlan)
 (Cashmore, Fox, Long and Magazzeni, *A Compilation of the Full PDDL+ Language into SMT*,
@@ -9,10 +9,7 @@ polynomial change, processes, events, timed initial literals and PDDL3 trajector
 *happenings* into a non-linear real arithmetic SMT formula and asking z3 for a model.
 
 Instead of the C++ tool chain of the original (VAL's parser, the Piranha computer algebra
-system and the z3 C++ API) it is built on actively maintained libraries. The encoding is made by the
-C++ core of [RanTanPlan](https://github.com/pyPMT/rantanplan), which is included here (see
-[`pysmtplan/rantanplan`](pysmtplan/rantanplan/README.md)), or by an encoder in Python that
-follows the original (see [Two engines](#two-engines)). The Python one uses:
+system and the z3 C++ API) it is built entirely on actively maintained Python libraries:
 
 | Concern | Original SMTPlan+ | pysmtplan |
 | --- | --- | --- |
@@ -30,9 +27,7 @@ pip install .            # or: pip install -e ".[dev]" for development
 ```
 
 Python 3.10 or newer is required. The dependencies (`unified-planning`, `pyparsing`, `sympy`,
-`z3-solver`) are pulled in automatically. The C++ engine is built on installation, which takes
-a minute or two and needs a C++20 compiler. It is built against the newest `z3-solver`; if an
-older one is installed, `pysmtplan` warns and runs in Python.
+`z3-solver`) are pulled in automatically.
 
 ## Usage
 
@@ -46,11 +41,10 @@ The options mirror the original binary:
 
 | Option | Meaning |
 | --- | --- |
-| `--engine` | `auto` (default), `cpp` or `python`, see [Two engines](#two-engines) |
 | `-l N` | begin iterative deepening at an encoding with `N` happenings (default 1) |
 | `-u N` | stop iterative deepening after `N` happenings; `-1` for unlimited (default) |
 | `-s N` | deepen with a step size of `N` (default 1) |
-| `-c N` | bound the cascade of events and actions at one happening (default 2, minimum 2; Python engine only) |
+| `-c N` | bound the cascade of events and actions at one happening (default 2, minimum 2) |
 | `-n` | do not solve; print the encoding for the lower bound in SMT-LIB 2 and exit |
 | `-v` | print timings to stderr |
 | `-d` | print the state trace of the model (events, running processes, fluent values) |
@@ -123,47 +117,7 @@ def ends_with_a_new_x(encoder, H):  # the last happening changes x
     return [encoder.value(x, H) != encoder.value(x, H - 1)]
 ```
 
-## Two engines
-
-Only the encoding differs: the search, `solve_all`, side constraints, `to_smt2` and the use of z3 are
-the same. `planner.engine` says which engine runs, and `-v` prints why if it is not the C++ one.
-
-`PlannerOptions(engine="auto")`, the default, takes the C++ engine but for:
-
-* numeric fluents without an initial value (the Python engine leaves them unconstrained; with
-  `--undefined-numeric V` the C++ one takes the problem);
-* `debug` / `-d`, for the trace, and `--flows cases`;
-* trajectory constraints in a problem without time, except `always` with `--sequential`;
-* events together with change of degree 3 or more, like `generator_events`. The C++ engine takes them,
-  but on the larger instances z3 needs minutes instead of a second;
-* whatever else RanTanPlan refuses.
-
-`engine="cpp"` raises `CppEngineError` where it cannot do what is asked, and `engine="python"` is the
-encoder described below.
-
-Without continuous time and with `--sequential`, the two find the same outcomes in the same number of
-happenings, which the tests check on random problems. With actions in parallel they can disagree, now
-and then, on whether two actions with conditional effects may share a happening. With continuous time
-they differ where the original SMTPlan+ departs from PDDL+:
-
-| | C++ | Python |
-| --- | --- | --- |
-| An event that an action enables | fires at the same instant | fires at the next happening |
-| An action that interferes with a timed initial literal | at least `min_happening_gap` away from it | may be at its instant |
-| A condition that changes and changes back between two happenings | needs a happening there | is missed |
-| A timed initial literal or event | may take a happening of its own | is part of the next one |
-| Cascades of events | as long as the problem needs | up to `cascade_bound` |
-
-So a plan may need a few more happenings with the C++ engine: raise `-u` if none is found.
-
-With the C++ engine `planner.ground` has only what can change: no action that can never apply, and no
-fluent that no such action changes. `encoder.value` still gives the value of those fluents, and for
-durative actions `encoder.end[a.id][h]` is whether `a` ends at happening `h`.
-
 ## How it works
-
-Steps 2 to 4 are those of the Python engine; for the C++ one see RanTanPlan's
-[developer docs](https://github.com/MFaisalZaki/RanTanPlan/tree/main/developer-docs).
 
 1. **Parsing** (`pysmtplan.pddl`): the files are read with unified-planning's `PDDLReader`.
    Its grammar is stricter than VAL's, so a small, purely syntactic normalisation pass runs
@@ -176,7 +130,11 @@ Steps 2 to 4 are those of the Python engine; for the C++ one see RanTanPlan's
    it is made of. `GrounderHelper` enumerates the parameter bindings, its simplifier folds the
    fluents that nothing ever modifies into constants, `ExpressionQuantifiersRemover` expands
    quantified conditions over the objects and operators whose conditions become `false` are
-   dropped, like VAL's `filterOps` in the original.
+   dropped, like VAL's `filterOps` in the original. `pysmtplan.reachability` then drops the
+   operators that can never apply and the fluents that never change, with the relaxation behind
+   planning graphs (Blum and Furst, 1997; Hoffmann and Nebel, 2001): a fluent never loses a value
+   it has had. So `planner.ground` has only what can change, while `encoder.value` still gives
+   the value of every fluent.
 3. **Algebra** (`pysmtplan.algebra`): for every numeric fluent with continuous effects and every
    combination of operators that may be running during an interval, the derivative is
    integrated symbolically with sympy, after substituting the flows of the fluents it depends
@@ -189,8 +147,13 @@ Steps 2 to 4 are those of the Python engine; for the C++ one see RanTanPlan's
    flows link layer `B-1` of one happening to layer 0 of the next. Explanatory frame axioms,
    the start/run/end bookkeeping of durative actions and processes, the boundary ("must")
    constraints that force a happening where an event or process condition changes sign, and
-   timed initial literals follow the C++ encoder. The encoding is incremental: deepening adds
+   timed initial literals follow the original's encoder. The encoding is incremental: deepening adds
    happenings to the same solver and the goal is passed as an assumption.
+
+   All happenings but the first have the same constraints over their own variables, so these are
+   built once and z3 puts the variables of the others in. Two layers share the variable of a
+   fluent that nothing can change between them, and a problem without durative actions, processes,
+   events and timed initial literals has constants for its times.
 
    Continuous change can be encoded in two ways. `--flows cases` is the original's: one
    implication per combination of running operators, which is exponential in the number of
@@ -217,8 +180,6 @@ Expressions are translated to sympy and to z3 by one unified-planning `DagWalker
 
 ## Differences from the original
 
-The first and the last of these hold for both engines.
-
 * The default configuration is z3's general solver with the guarded-sum flow encoding. On the
   bundled benchmarks it is consistently faster than the original's `qfnra-nlsat` tactic with
   the case-split flows (for example 1s instead of 14s on `gen_events_prob04`, 0.2s instead of
@@ -242,7 +203,7 @@ The first and the last of these hold for both engines.
 
 * Universally quantified effects, timed goals, and conditions on continuous effects or timed
   initial literals are rejected with `UnsupportedFeatureError`. Disjunctive and quantified conditions are fine.
-* In the Python engine, trajectory constraints are checked on the states at the happenings, like over-all
+* Trajectory constraints are checked on the states at the happenings, like over-all
   conditions, not at every instant of the continuous change between two happenings. A
   numeric `always` condition that is violated and restored strictly between two happenings
   is therefore not detected (this needs non-monotonic change or a disjunctive condition).
@@ -257,7 +218,7 @@ The first and the last of these hold for both engines.
   original behaves the same way; the `generator_events` benchmark relies on it). Such free
   variables make the SMT problem much harder: `gen_events_prob05` times out after minutes
   as shipped but solves in seconds with `--undefined-numeric 0`.
-* The Python encoding inherits the semantics of the original: an event enabled by the effects of an
+* The encoding inherits the semantics of the original: an event enabled by the effects of an
   action fires at the next happening, not instantaneously.
 
 ## Benchmarks
@@ -274,6 +235,5 @@ uninitialised (see Limitations) and need `--undefined-numeric 0` to solve quickl
 ```bash
 pip install -e ".[dev]"
 pytest             # unit tests, benchmark plans validated by small simulators, CLI tests
-pytest --engine python   # the same with the Python engine
 ruff check . && ruff format --check .
 ```

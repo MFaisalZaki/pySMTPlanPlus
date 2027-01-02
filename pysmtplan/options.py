@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 
-ENGINES = ("auto", "cpp", "python")
-
 
 @dataclass
 class PlannerOptions:
@@ -14,17 +12,11 @@ class PlannerOptions:
 
     The names mirror the command line flags of the original SMTPlan+:
 
-    * ``engine`` says what makes the encoding: ``"cpp"`` is the C++ core of
-      RanTanPlan, ``"python"`` this package's own encoder, and ``"auto"``
-      (default) is the C++ core unless it cannot do what is asked or is known
-      to be much slower at it. See "Two
-      engines" in the README.
     * ``lower_bound`` / ``upper_bound`` / ``step_size`` control the iterative
       deepening over the number of happenings (``-l``, ``-u``, ``-s``).
       ``upper_bound=None`` means unlimited.
     * ``cascade_bound`` bounds the length of the chain of events and actions
-      that may occur at a single happening (``-c``, minimum 2). Only the
-      Python engine needs it; the C++ one finds its own.
+      that may occur at a single happening (``-c``, minimum 2).
     * ``min_happening_gap`` is the minimum time between two consecutive
       happenings (the original hard codes 1/10).
     * ``solver`` is ``"default"`` for z3's general solver (with a fallback to
@@ -58,7 +50,6 @@ class PlannerOptions:
     normalize_pddl: bool = True
     verbose: bool = False
     debug: bool = False
-    engine: str = "auto"
 
     def __post_init__(self) -> None:
         if self.lower_bound < 1:
@@ -72,8 +63,6 @@ class PlannerOptions:
         self.min_happening_gap = Fraction(self.min_happening_gap)
         if self.min_happening_gap <= 0:
             raise ValueError("min_happening_gap must be positive")
-        if self.engine not in ENGINES:
-            raise ValueError("engine must be 'auto', 'cpp' or 'python'")
         if self.solver not in ("qfnra-nlsat", "default"):
             raise ValueError("solver must be 'qfnra-nlsat' or 'default'")
         if self.flow_encoding not in ("sum", "cases"):

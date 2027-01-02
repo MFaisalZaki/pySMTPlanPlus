@@ -8,7 +8,7 @@ import warnings
 from fractions import Fraction
 
 from .errors import PySMTPlanError
-from .options import ENGINES, PlannerOptions
+from .options import PlannerOptions
 from .planner import Planner
 
 
@@ -19,14 +19,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("domain", help="PDDL+ domain file")
     parser.add_argument("problem", help="PDDL+ problem file")
-    parser.add_argument(
-        "--engine",
-        choices=ENGINES,
-        default="auto",
-        help="what makes the encoding: the C++ core of RanTanPlan, this package's own Python "
-        "encoder, or (auto, the default) the first unless it cannot do what is asked or is much "
-        "slower at it",
-    )
     parser.add_argument(
         "-l",
         "--lower",
@@ -135,7 +127,6 @@ def main(argv: list[str] | None = None) -> int:
         normalize_pddl=not args.no_normalize,
         verbose=args.verbose,
         debug=args.debug,
-        engine=args.engine,
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore" if not args.verbose else "default")

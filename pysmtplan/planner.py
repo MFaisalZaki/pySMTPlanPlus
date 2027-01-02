@@ -4,28 +4,30 @@ from __future__ import annotations
 
 import sys
 import time
-import warnings
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import z3
 from unified_planning.io import PDDLWriter
 from unified_planning.model import FNode, Problem
 from unified_planning.plans import ActionInstance, TimeTriggeredPlan
 
-from .cpp import CppEncoder, CppEngineError, CppGroundProblem, slower
-from .encoder import Encoder, HappeningEncoder, model_value, z3_or
+from .encoder import HappeningEncoder, model_value, z3_or
 from .errors import PySMTPlanError
-from .grounding import GroundProblem, ground
+from .grounding import ground
 from .options import PlannerOptions
 from .pddl import load_problem
+
+if TYPE_CHECKING:
+    from .algebra import Algebraist
 
 Outcome = Mapping[FNode, "bool | int | Fraction"]
 """The values some ground fluents end on."""
 
-SideConstraints = Callable[[Encoder, int], Iterable[z3.BoolRef]]
+SideConstraints = Callable[[HappeningEncoder, int], Iterable[z3.BoolRef]]
 """What to ask of plans besides the problem, over the variables of the encoding.
 Called once for each number of happenings, when they are encoded. It returns
 what a plan of exactly that length must satisfy; what holds of its happenings
@@ -83,35 +85,18 @@ class Planner:
         self.side_constraints = side_constraints
         self._constrained: set[int] = set()
         self.problem = problem
-        self.ground: GroundProblem | CppGroundProblem
-        self.encoder: Encoder
-        self.engine = self.options.engine  # "cpp" or "python", once it is made
-        if self.engine != "python":
-            started = time.perf_counter()
-            try:
-                if self.engine == "auto" and (reason := slower(problem)):
-                    raise CppEngineError(reason)
-                self.encoder = CppEncoder(problem, self.options)
-            except CppEngineError as error:
-                if self.engine == "cpp":
-                    raise
-                self._log(f"Not the C++ engine: {error}")
-                if isinstance(error.__cause__, ImportError):
-                    warnings.warn(f"pysmtplan runs in Python: {error}", stacklevel=2)
-            else:
-                self.engine = "cpp"
-                self.ground = self.encoder.g
-                self._log(f"Grounded:\t{time.perf_counter() - started:.3f} seconds (C++)")
-                return
-        self.engine = "python"
         started = time.perf_counter()
         self.ground = ground(problem, self.options.undefined_numeric_default)
         self._log(f"Grounded:\t{time.perf_counter() - started:.3f} seconds")
-        started = time.perf_counter()
-        from .algebra import Algebraist  # it loads sympy, which the C++ engine does without
+        self.algebra: Algebraist | None = None
+        if any(
+            op.continuous_effects for op in (*self.ground.durative_actions, *self.ground.processes)
+        ):
+            started = time.perf_counter()
+            from .algebra import Algebraist  # it loads sympy, which takes a while
 
-        self.algebra = Algebraist(self.ground)
-        self._log(f"Algebra:\t{time.perf_counter() - started:.3f} seconds")
+            self.algebra = Algebraist(self.ground)
+            self._log(f"Algebra:\t{time.perf_counter() - started:.3f} seconds")
         self.encoder = HappeningEncoder(self.ground, self.algebra, self.options)
 
     @classmethod

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import itertools
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import TYPE_CHECKING
@@ -48,12 +48,20 @@ from .grounding import (
 )
 from .options import PlannerOptions
 
-if TYPE_CHECKING:  # it loads sympy, which the C++ engine does without
+if TYPE_CHECKING:  # it loads sympy, which takes a while
     from .algebra import Algebraist
 
 # z3.And([]) and z3.Or([]) build applications without arguments, which z3
 # prints as the invalid SMT-LIB terms "and" and "or"; these two keep the
-# exported encoding well formed.
+# exported encoding well formed. They also take their arguments as they are:
+# z3.And and z3.Or look up and compare the sort of each one, which takes longer
+# than all the rest of a large encoding.
+
+
+def _nary(make, args: list[z3.BoolRef]) -> z3.BoolRef:
+    ctx = args[0].ctx
+    asts = (z3.Ast * len(args))(*[arg.as_ast() for arg in args])
+    return z3.BoolRef(make(ctx.ref(), len(args), asts), ctx)
 
 
 def z3_or(args: list[z3.BoolRef]) -> z3.BoolRef:
@@ -61,7 +69,7 @@ def z3_or(args: list[z3.BoolRef]) -> z3.BoolRef:
         return z3.BoolVal(False)
     if len(args) == 1:
         return args[0]
-    return z3.Or(*args)
+    return _nary(z3.Z3_mk_or, args)
 
 
 def z3_and(args: list[z3.BoolRef]) -> z3.BoolRef:
@@ -69,7 +77,7 @@ def z3_and(args: list[z3.BoolRef]) -> z3.BoolRef:
         return z3.BoolVal(True)
     if len(args) == 1:
         return args[0]
-    return z3.And(*args)
+    return _nary(z3.Z3_mk_and, args)
 
 
 def collect_comparisons(expr: FNode) -> list[tuple[FNode, FNode]]:
@@ -175,18 +183,22 @@ class _Writer:
     reads: set[int] = field(default_factory=set)
 
 
-class Encoder:
-    """An incremental encoding of a ground problem, and the solver that holds it.
+class HappeningEncoder:
+    """Incrementally encodes a ground PDDL+ problem into a z3 solver.
 
-    A subclass says what the encoding is: :meth:`encode`, :meth:`_goal_at`,
-    :meth:`_value` and :meth:`duration`, the times ``t[h]`` of the happenings
-    and whether operator ``a`` starts at each, ``sta[a.id][h]``.
+    All happenings but the first have the same constraints, over the variables
+    of the happening and of the one before. So they are built for one, and the
+    others get them with their own variables put in, by z3 (:meth:`_repeat`). In
+    a problem without time, and without a memory of the past, already the first
+    happening is like the others.
+
+    Two layers share the variable of a fluent if nothing can change it between
+    them, so there is no constraint to say that it stays as it is.
+
+    :param algebra: The flows of the problem; None if nothing changes continuously.
     """
 
-    t: list[z3.ArithRef]
-    sta: dict[int, list[z3.BoolRef]]
-
-    def __init__(self, ground, options: PlannerOptions):
+    def __init__(self, ground: GroundProblem, algebra: Algebraist | None, options: PlannerOptions):
         self.g = ground
         self.opt = options
         self.H = 0
@@ -196,110 +208,7 @@ class Encoder:
         self._goal: z3.BoolRef | None = None
         self._goal_horizon = 0
         self._answered_by: z3.Solver = self.solver
-
-    def encode(self, H: int) -> None:
-        """Extend the encoding to ``H`` happenings."""
-        raise NotImplementedError
-
-    def _goal_at(self, H: int) -> list[z3.BoolRef]:
-        """What holds after the last of ``H`` happenings of a plan."""
-        raise NotImplementedError
-
-    def _value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
-        raise NotImplementedError
-
-    def duration(self, model: z3.ModelRef, op_id: int, h: int) -> Fraction | None:
-        """How long the operator that starts at happening ``h`` takes; None for an
-        instantaneous action."""
-        raise NotImplementedError
-
-    def value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
-        """The value of a ground fluent after that many happenings, 0 for the initial state."""
-        if fluent in self.g.literal_index or fluent in self.g.function_index:
-            return self._value(fluent, happenings)
-        initial = self.g.problem.initial_value(fluent)  # nothing ever changes it
-        if fluent.type.is_bool_type():
-            return z3.BoolVal(initial.is_true())
-        return z3.RealVal(Fraction(initial.constant_value()))
-
-    def _make_solver(self) -> z3.Solver:
-        if self.opt.solver == "qfnra-nlsat":
-            solver = z3.Tactic("qfnra-nlsat").solver()
-        else:
-            solver = z3.Solver()
-        if self.opt.random_seed is not None:
-            z3.set_param("smt.random_seed", self.opt.random_seed)
-            z3.set_param("nlsat.seed", self.opt.random_seed)
-        return solver
-
-    def add(self, constraint: z3.BoolRef) -> None:
-        self.solver.add(constraint)
-        self.assertions += 1
-
-    def goal_assumption(self, H: int) -> z3.BoolRef:
-        """A fresh literal implying the goal at the last of ``H`` happenings."""
-        if self._goal is not None and self._goal_horizon == H:
-            return self._goal
-        goal = z3.Bool(f"goal@{H}")
-        self.add(z3.Implies(goal, z3_and(self._goal_at(H))))
-        self._goal, self._goal_horizon = goal, H
-        return goal
-
-    def require(self, H: int, constraint: z3.BoolRef) -> None:
-        """Ask ``constraint`` of the plans with ``H`` happenings, and of no longer one."""
-        self.add(z3.Implies(self.goal_assumption(H), constraint))
-
-    def _ask(self, solver: z3.Solver, goal: z3.BoolRef) -> z3.CheckSatResult:
-        if self.timeout is not None:
-            solver.set("timeout", max(1, int(self.timeout * 1000)))
-        self._answered_by = solver
-        return solver.check(goal)
-
-    def check(self, H: int | None = None) -> z3.CheckSatResult:
-        """Check whether a plan with ``H`` happenings exists.
-
-        With the default solver an *unknown* answer that is not a timeout is
-        retried with the ``qfnra-nlsat`` tactic, which is complete for
-        non-linear real arithmetic.
-        """
-        H = self.H if H is None else H
-        if H > self.H:
-            self.encode(H)
-        goal = self.goal_assumption(H)
-        result = self._ask(self.solver, goal)
-        if result == z3.unknown and self.opt.solver == "default":
-            reason = self.solver.reason_unknown()
-            if "timeout" not in reason and "canceled" not in reason:
-                fallback = z3.Tactic("qfnra-nlsat").solver()
-                fallback.add(*self.solver.assertions())
-                result = self._ask(fallback, goal)
-        return result
-
-    def reason_unknown(self) -> str:
-        return self._answered_by.reason_unknown()
-
-    def model(self) -> z3.ModelRef:
-        return self._answered_by.model()
-
-    def to_smt2(self, H: int) -> str:
-        """The encoding for ``H`` happenings, with the goal asserted, in SMT-LIB 2."""
-        self.encode(H)
-        self.solver.push()
-        self.solver.add(self.goal_assumption(H))
-        text = self.solver.to_smt2()
-        self.solver.pop()
-        return text
-
-
-class HappeningEncoder(Encoder):
-    """Incrementally encodes a ground PDDL+ problem into a z3 solver."""
-
-    def __init__(self, ground: GroundProblem, algebra: Algebraist, options: PlannerOptions):
-        from .algebra import polynomial_terms
-
-        super().__init__(ground, options)
         self.alg = algebra
-        self._terms = polynomial_terms
         self.B = options.cascade_bound
 
         self.t: list[z3.ArithRef] = []
@@ -316,10 +225,25 @@ class HappeningEncoder(Encoder):
         # state, and what each happening would owe if it were the last
         self._memory: list[tuple[z3.BoolRef, ...]] = [() for _ in ground.constraints]
         self._owed: list[list[z3.BoolRef]] = []
+        self._remembered: list[list[tuple[str, z3.BoolRef]]] = []
+        # the happening that the later ones repeat, and its constraints
+        self._pattern = 0 if ground.timeless and not ground.constraints else 1
+        self._record: list[z3.BoolRef] | None = None
+        self._repeated: z3.BoolRef | None = None
         self._converter = _Z3Converter(self)
         self._build_tables()
 
     # -- setup -----------------------------------------------------------
+
+    def _make_solver(self) -> z3.Solver:
+        if self.opt.solver == "qfnra-nlsat":
+            solver = z3.Tactic("qfnra-nlsat").solver()
+        else:
+            solver = z3.Solver()
+        if self.opt.random_seed is not None:
+            z3.set_param("smt.random_seed", self.opt.random_seed)
+            z3.set_param("nlsat.seed", self.opt.random_seed)
+        return solver
 
     def _build_tables(self) -> None:
         """Index which operators add, delete or assign each fluent, and on what condition."""
@@ -359,6 +283,35 @@ class HappeningEncoder(Encoder):
         for til in self.g.tils:
             register(til.effects, til.id, self.lit_til_add, self.lit_til_del, self.fn_til_assign)
 
+        def changes(arriving: bool, event: bool, action: bool) -> list[bool]:
+            """Whether the fluent may be another at each layer than at the one before."""
+            return [arriving] + [event] * (self.B - 2) + [event or action]
+
+        self._lit_changes = [
+            changes(
+                bool(self.lit_til_add[i] or self.lit_til_del[i]),
+                bool(self.lit_event_add[i] or self.lit_event_del[i]),
+                bool(
+                    self.lit_start_add[i]
+                    or self.lit_start_del[i]
+                    or self.lit_end_add[i]
+                    or self.lit_end_del[i]
+                ),
+            )
+            for i in range(n_lit)
+        ]
+        self._fn_changes = [
+            changes(
+                bool(self.fn_til_assign[i]) or self._has_flows(i),
+                bool(self.fn_event_assign[i]),
+                bool(self.fn_start_assign[i] or self.fn_end_assign[i]),
+            )
+            for i in range(n_fn)
+        ]
+
+    def _has_flows(self, fid: int) -> bool:
+        return self.alg is not None and self.alg.has_flows(fid)
+
     # -- expressions -----------------------------------------------------
 
     def expr(self, e: FNode, h: int, b: int) -> z3.ExprRef:
@@ -369,7 +322,18 @@ class HappeningEncoder(Encoder):
         return z3_and([self.expr(c, h, b) for c in conds])
 
     def duration(self, model: z3.ModelRef, op_id: int, h: int) -> Fraction | None:
+        """How long the operator that starts at happening ``h`` takes; None for an
+        instantaneous action."""
         return model_value(model, self.dur[op_id][h]) if op_id in self.dur else None
+
+    def value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
+        """The value of a ground fluent after that many happenings, 0 for the initial state."""
+        if fluent in self.g.literal_index or fluent in self.g.function_index:
+            return self._value(fluent, happenings)
+        initial = self.g.problem.initial_value(fluent)  # nothing ever changes it
+        if fluent.type.is_bool_type():
+            return z3.BoolVal(initial.is_true())
+        return z3.RealVal(Fraction(initial.constant_value()))
 
     def _value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
         if fluent in self.g.literal_index:
@@ -397,6 +361,11 @@ class HappeningEncoder(Encoder):
         if not terms:
             return z3.RealVal(0)
         return z3.Sum(terms) if len(terms) > 1 else terms[0]
+
+    def _terms(self, polynomial):
+        from .algebra import polynomial_terms
+
+        return polynomial_terms(polynomial)
 
     def flow_expr(self, polynomial, h: int) -> z3.ArithRef:
         """A flow polynomial over the interval starting at happening ``h``."""
@@ -426,35 +395,100 @@ class HappeningEncoder(Encoder):
         """Extend the encoding to ``H`` happenings."""
         for h in range(self.H, H):
             self._declare(h)
-            self._encode_timing(h)
             if h == 0:
                 self._encode_initial_state()
-            self._encode_tils(h)
-            for a in self.g.actions:
-                self._encode_action(a, h)
-            for d in self.g.durative_actions:
-                self._encode_durative(d, h)
-            for p in self.g.processes:
-                self._encode_process(p, h)
-            for ev in self.g.events:
-                self._encode_event(ev, h)
-            self._encode_literal_support(h)
-            self._encode_function_support(h)
-            self._encode_function_flows(h)
-            if self.opt.sequential:
-                self._encode_single_start(h)
-            if not self.opt.sequential or self.g.durative_actions:
-                self._encode_mutexes(h)
-            self._encode_trajectory_constraints(h)
+            if h > self._pattern:
+                self._repeat(h)
+                continue
+            self._record = []
+            self._encode_happening(h)
+            constraints, self._record = self._record, None
+            self.solver.add(constraints)
+            if h == self._pattern:
+                self._repeated = z3_and(constraints)
         self.H = max(self.H, H)
 
+    def add(self, constraint: z3.BoolRef) -> None:
+        if self._record is None:
+            self.solver.add(constraint)
+        else:
+            self._record.append(constraint)
+        self.assertions += 1
+
+    def _encode_happening(self, h: int) -> None:
+        self._encode_timing(h)
+        self._encode_tils(h)
+        for a in self.g.actions:
+            self._encode_action(a, h)
+        for d in self.g.durative_actions:
+            self._encode_durative(d, h)
+        for p in self.g.processes:
+            self._encode_process(p, h)
+        for ev in self.g.events:
+            self._encode_event(ev, h)
+        self._encode_literal_support(h)
+        self._encode_function_support(h)
+        self._encode_function_flows(h)
+        if self.opt.sequential:
+            self._encode_single_start(h)
+        if not self.opt.sequential or self.g.durative_actions:
+            self._encode_mutexes(h)
+        self._encode_trajectory_constraints(h)
+
+    def _variables(self, h: int) -> Iterator[z3.ExprRef]:
+        """The variables of happening ``h``, in the same order for every one."""
+        for layers in itertools.chain(self.lit, self.fn):
+            yield from layers[h]
+        for table in (self.sta, self.end, self.run, self.dur, self.til):
+            for variables in table.values():
+                yield variables[h]
+        for triggers in self.ev.values():
+            yield from triggers[h]
+        if not self.g.timeless:
+            yield self.t[h]
+            yield self.d[h]
+
+    def _repeat(self, h: int) -> None:
+        """Give happening ``h`` the constraints of the pattern."""
+        k = self._pattern
+        # what the constraint carries from the past has new variables here as well
+        if self._remembered:
+            again = [(stem, z3.Bool(f"{stem}@{h}")) for stem, _ in self._remembered[k]]
+            self._remembered.append(again)
+        new: dict[int, tuple[z3.ExprRef, z3.ExprRef]] = {}
+        for back in range(min(k, 1) + 1):
+            olds, news = self._variables(k - back), self._variables(h - back)
+            if self._remembered:
+                olds = itertools.chain(olds, (v for _, v in self._remembered[k - back]))
+                news = itertools.chain(news, (v for _, v in self._remembered[h - back]))
+            for old, replacement in zip(olds, news, strict=True):
+                new[old.get_id()] = (old, replacement)
+        pairs = [pair for pair in new.values() if pair[0].get_id() != pair[1].get_id()]
+        assert self._repeated is not None
+        self.solver.add(z3.substitute(self._repeated, *pairs))
+        self.assertions += 1
+        self._owed.append([z3.substitute(owed, *pairs) for owed in self._owed[k]])
+
     def _declare(self, h: int) -> None:
-        self.t.append(z3.Real(f"t{h}"))
-        self.d.append(z3.Real(f"d{h}"))
+        if self.g.timeless:  # as soon as can be
+            self.t.append(z3.RealVal(h * self.opt.min_happening_gap))
+            self.d.append(z3.RealVal(self.opt.min_happening_gap))
+        else:
+            self.t.append(z3.Real(f"t{h}"))
+            self.d.append(z3.Real(f"d{h}"))
+
+        def layers(sort, fluent, before, changes: list[bool]) -> None:
+            state = [] if h else [sort(f"{fluent}@0.0")]
+            last = before[h - 1][-1] if h else None
+            for b in range(len(state), self.B):
+                last = state[-1] if state else last
+                state.append(sort(f"{fluent}@{h}.{b}") if changes[b] else last)
+            before.append(state)
+
         for i, lit in enumerate(self.g.literals):
-            self.lit[i].append([z3.Bool(f"{lit}@{h}.{b}") for b in range(self.B)])
+            layers(z3.Bool, lit, self.lit[i], self._lit_changes[i])
         for i, fn in enumerate(self.g.functions):
-            self.fn[i].append([z3.Real(f"{fn}@{h}.{b}") for b in range(self.B)])
+            layers(z3.Real, fn, self.fn[i], self._fn_changes[i])
         for op in itertools.chain(self.g.durative_actions, self.g.processes):
             self.sta.setdefault(op.id, []).append(z3.Bool(f"{op.label}@{h}.sta"))
             self.end.setdefault(op.id, []).append(z3.Bool(f"{op.label}@{h}.end"))
@@ -470,6 +504,8 @@ class HappeningEncoder(Encoder):
             self.til.setdefault(til.id, []).append(z3.Bool(f"til{til.id}@{h}"))
 
     def _encode_timing(self, h: int) -> None:
+        if self.g.timeless:
+            return
         if h == 0:
             self.add(self.t[0] == 0)
         else:
@@ -640,6 +676,8 @@ class HappeningEncoder(Encoder):
         for i in range(len(self.g.literals)):
             vars_h = self.lit[i][h]
             for b in range(1, self.B):
+                if not self._lit_changes[i][b]:
+                    continue
                 adders = [vars_h[b - 1]] + self._firing_events(self.lit_event_add[i], h, b - 1)
                 deleters = [z3.Not(vars_h[b - 1])]
                 deleters += self._firing_events(self.lit_event_del[i], h, b - 1)
@@ -648,7 +686,7 @@ class HappeningEncoder(Encoder):
                     deleters += self._firing(self.lit_start_del[i], self.lit_end_del[i], h)
                 self.add(z3.Implies(vars_h[b], z3_or(adders)))
                 self.add(z3.Implies(z3.Not(vars_h[b]), z3_or(deleters)))
-            if h > 0:
+            if h > 0 and self._lit_changes[i][0]:
                 previous = self.lit[i][h - 1][self.B - 1]
                 adders = [previous] + [self.til[t][h] for t, _ in self.lit_til_add[i]]
                 deleters = [z3.Not(previous)] + [self.til[t][h] for t, _ in self.lit_til_del[i]]
@@ -660,6 +698,8 @@ class HappeningEncoder(Encoder):
         for i in range(len(self.g.functions)):
             vars_h = self.fn[i][h]
             for b in range(1, self.B):
+                if not self._fn_changes[i][b]:
+                    continue
                 changers = self._firing_events(self.fn_event_assign[i], h, b - 1)
                 if b == self.B - 1:
                     changers += self._firing(self.fn_start_assign[i], self.fn_end_assign[i], h)
@@ -670,10 +710,12 @@ class HappeningEncoder(Encoder):
         if h == 0:
             return
         for i in range(len(self.g.functions)):
+            if not self._fn_changes[i][0]:
+                continue
             arrive = self.fn[i][h][0]
             leave = self.fn[i][h - 1][self.B - 1]
             til_vars = [self.til[t][h] for t, _ in self.fn_til_assign[i]]
-            if not self.alg.has_flows(i):
+            if not self._has_flows(i):
                 self.add(z3_or([arrive == leave] + til_vars))
                 continue
             no_til = z3_and([z3.Not(v) for v in til_vars])
@@ -785,9 +827,10 @@ class HappeningEncoder(Encoder):
 
     # -- trajectory constraints -------------------------------------------
 
-    def _remember(self, name: str, value: z3.BoolRef) -> z3.BoolRef:
+    def _remember(self, stem: str, value: z3.BoolRef) -> z3.BoolRef:
         """A fresh variable equal to ``value``, to carry a fact along the state sequence."""
-        var = z3.Bool(name)
+        var = z3.Bool(f"{stem}@{len(self._remembered) - 1}")
+        self._remembered[-1].append((stem, var))
         self.add(var == value)
         return var
 
@@ -803,9 +846,11 @@ class HappeningEncoder(Encoder):
         """
         no = z3.BoolVal(False)
         owed: list[z3.BoolRef] = []
+        if self.g.constraints:
+            self._remembered.append([])
         for i, constraint in enumerate(self.g.constraints):
             for b in range(self.B):
-                name = f"c{i}@{h}.{b}"
+                name = f"c{i}.{b}"
                 if constraint.is_false():
                     self.add(no)
                     continue
@@ -849,6 +894,62 @@ class HappeningEncoder(Encoder):
         parts = [self.expr(goal, last, self.B - 1) for goal in self.g.goals]
         parts += [z3.Not(self.run[d.id][last]) for d in self.g.durative_actions]
         return parts + self._owed[last]
+
+    # -- search -------------------------------------------------------------
+
+    def goal_assumption(self, H: int) -> z3.BoolRef:
+        """A fresh literal implying the goal at the last of ``H`` happenings."""
+        if self._goal is not None and self._goal_horizon == H:
+            return self._goal
+        goal = z3.Bool(f"goal@{H}")
+        self.add(z3.Implies(goal, z3_and(self._goal_at(H))))
+        self._goal, self._goal_horizon = goal, H
+        return goal
+
+    def require(self, H: int, constraint: z3.BoolRef) -> None:
+        """Ask ``constraint`` of the plans with ``H`` happenings, and of no longer one."""
+        self.add(z3.Implies(self.goal_assumption(H), constraint))
+
+    def _ask(self, solver: z3.Solver, goal: z3.BoolRef) -> z3.CheckSatResult:
+        if self.timeout is not None:
+            solver.set("timeout", max(1, int(self.timeout * 1000)))
+        self._answered_by = solver
+        return solver.check(goal)
+
+    def check(self, H: int | None = None) -> z3.CheckSatResult:
+        """Check whether a plan with ``H`` happenings exists.
+
+        With the default solver an *unknown* answer that is not a timeout is
+        retried with the ``qfnra-nlsat`` tactic, which is complete for
+        non-linear real arithmetic.
+        """
+        H = self.H if H is None else H
+        if H > self.H:
+            self.encode(H)
+        goal = self.goal_assumption(H)
+        result = self._ask(self.solver, goal)
+        if result == z3.unknown and self.opt.solver == "default":
+            reason = self.solver.reason_unknown()
+            if "timeout" not in reason and "canceled" not in reason:
+                fallback = z3.Tactic("qfnra-nlsat").solver()
+                fallback.add(*self.solver.assertions())
+                result = self._ask(fallback, goal)
+        return result
+
+    def reason_unknown(self) -> str:
+        return self._answered_by.reason_unknown()
+
+    def model(self) -> z3.ModelRef:
+        return self._answered_by.model()
+
+    def to_smt2(self, H: int) -> str:
+        """The encoding for ``H`` happenings, with the goal asserted, in SMT-LIB 2."""
+        self.encode(H)
+        self.solver.push()
+        self.solver.add(self.goal_assumption(H))
+        text = self.solver.to_smt2()
+        self.solver.pop()
+        return text
 
 
 def model_value(model: z3.ModelRef, var: z3.ExprRef) -> Fraction | bool:

@@ -8,7 +8,8 @@ replaces static fluents (fluents nothing ever modifies) by their initial
 value, ``ExpressionQuantifiersRemover`` expands quantifiers over the objects
 and ``FreeVarsExtractor`` collects the fluents an expression reads.
 Operators whose conditions simplify to ``false`` are dropped, mirroring the
-``filterOps`` step of VAL that the original SMTPlan relies on.
+``filterOps`` step of VAL that the original SMTPlan relies on, and so are those
+that no plan can reach (:mod:`pysmtplan.reachability`).
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from unified_planning.model.operators import OperatorKind
 from unified_planning.model.walkers import ExpressionQuantifiersRemover
 
 from .errors import UnsupportedFeatureError
+from .reachability import Reachability
 
 TRAJECTORY_OPERATORS = (
     OperatorKind.ALWAYS,
@@ -152,7 +154,12 @@ class GroundTIL:
 
 @dataclass
 class GroundProblem:
-    """The grounded problem consumed by the algebraist and the encoder."""
+    """The grounded problem consumed by the algebraist and the encoder.
+
+    Only what can change is here: an operator that can never apply is left out,
+    and a fluent that none of the others changes is neither among the literals
+    nor the functions, but replaced by its value.
+    """
 
     problem: Problem
     literals: list[FNode]
@@ -174,6 +181,11 @@ class GroundProblem:
         """Operators that can appear in a plan (actions, not processes or events)."""
         yield from self.actions
         yield from self.durative_actions
+
+    @property
+    def timeless(self) -> bool:
+        """Nothing in the problem takes time or happens at a time."""
+        return not (self.durative_actions or self.processes or self.events or self.tils)
 
 
 def define_missing_values(problem: Problem, numeric_default: Fraction | None) -> None:
@@ -207,6 +219,7 @@ class _Grounder:
         self.quantifiers = ExpressionQuantifiersRemover(env)
         self.fluents = env.free_vars_extractor.get
         self.next_id = 0
+        self._resolved: dict[FNode, FNode] = {}
 
     # -- helpers ---------------------------------------------------------
 
@@ -216,7 +229,16 @@ class _Grounder:
 
     def resolve(self, expr: FNode, subs: dict) -> FNode:
         """Instantiate parameters, expand quantifiers, fold static fluents and simplify."""
-        expr = self.quantifiers.remove_quantifiers(expr.substitute(subs), self.problem)
+        if expr.is_constant():
+            return expr
+        if subs:
+            expr = expr.substitute(subs)
+        if expr not in self._resolved:
+            self._resolved[expr] = self._fold(expr)
+        return self._resolved[expr]
+
+    def _fold(self, expr: FNode) -> FNode:
+        expr = self.quantifiers.remove_quantifiers(expr, self.problem)
         expr = self.helper.simplifier.simplify(expr)
         for fluent_exp in self.fluents(expr):
             if fluent_exp.fluent() in self.static_fluents:
@@ -248,20 +270,24 @@ class _Grounder:
                 raise UnsupportedFeatureError(
                     f"universally quantified effects are not supported ({where})"
                 )
-            fluent = effect.fluent.substitute(subs)
+            fluent = effect.fluent.substitute(subs) if subs else effect.fluent
             condition = self.resolve(effect.condition, subs)
             value = self.resolve(effect.value, subs)
             if not fluent.type.is_bool_type():
                 ground.append(GroundEffect(fluent, effect.kind, value, condition))
                 continue
-            when = em.And(condition, value).simplify()
-            unless = em.And(condition, em.Not(value)).simplify()
+            if value.is_bool_constant():
+                never = em.FALSE()
+                when, unless = (condition, never) if value.is_true() else (never, condition)
+            else:
+                when = em.And(condition, value).simplify()
+                unless = em.And(condition, em.Not(value)).simplify()
             ground.append(GroundEffect(fluent, effect.kind, em.TRUE(), when))
             ground.append(GroundEffect(fluent, effect.kind, em.FALSE(), unless))
             adds.setdefault(fluent, []).append(when)
         kept = []
         for e in ground:
-            if e.is_delete:
+            if e.is_delete and not all(when.is_false() for when in adds[e.fluent]):
                 left = em.And(e.condition, em.Not(em.Or(adds[e.fluent]))).simplify()
                 e = replace(e, condition=left)
             if not e.condition.is_false():
@@ -408,6 +434,20 @@ class _Grounder:
         if goals is None:
             goals = [self.em.FALSE()]
         constraints = self.trajectory_constraints()
+
+        reach = Reachability(problem, [*actions, *processes, *events], durative, tils)
+        actions, processes, events, durative = (
+            [reach.folded(op) for op in ops if reach.applicable(op)]
+            for ops in (actions, processes, events, durative)
+        )
+        goals = reach.conditions(goals)
+        if any(goal.is_false() for goal in goals):
+            goals = [self.em.FALSE()]
+        constraints = [
+            c if c.is_false() else self.em.create_node(c.node_type, tuple(map(reach.fold, c.args)))
+            for c in constraints
+        ]
+        tils = [replace(til, effects=reach.effects(til.effects)) for til in tils]
 
         # the state variables are the fluents something still reads or writes
         mentioned: set[FNode] = set()

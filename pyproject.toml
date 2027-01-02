@@ -1,6 +1,6 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "nanobind", "z3-solver>=4.13"]
-build-backend = "scikit_build_core.build"
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "pysmtplan"
@@ -30,14 +30,8 @@ pysmtplan = "pysmtplan.cli:main"
 [project.urls]
 "Original SMTPlan" = "https://github.com/KCL-Planning/SMTPlan"
 
-[tool.scikit-build]
-# The C++ engine, a copy of RanTanPlan: see pysmtplan/rantanplan/README.md
-cmake.source-dir = "pysmtplan/rantanplan/cpp"
-build-dir = "build/{wheel_tag}"
-build.tool-args = ["-j4"]
-wheel.packages = ["pysmtplan"]
-wheel.exclude = ["pysmtplan/rantanplan/cpp/**"]
-sdist.exclude = ["benchmarks/", ".github/"]
+[tool.setuptools.packages.find]
+include = ["pysmtplan*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -47,7 +41,6 @@ markers = ["slow: takes more than a few seconds"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-extend-exclude = ["pysmtplan/rantanplan"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
