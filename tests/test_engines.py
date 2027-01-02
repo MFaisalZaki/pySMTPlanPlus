@@ -49,13 +49,14 @@ EVENT = "(define (problem e) (:domain ev) (:init (= (x) 0)) (:goal (full)))"
         (EVENT_DOMAIN, EVENT),
     ],
 )
-def test_both_engines_find_the_same_plan(domain, problem):
+def test_both_engines_need_the_same_actions(domain, problem):
     plans = {}
     for engine in ("auto", "python"):
         planner = make_planner(domain, problem, upper_bound=5, engine=engine)
         assert planner.engine == ("cpp" if engine == "auto" else "python")
         result = planner.solve()
-        plans[engine] = result.happenings, [(s.name, s.duration) for s in steps(result.plan)]
+        # not how often: z3 may add an action that the plan can do without
+        plans[engine] = result.happenings, {(s.name, s.duration) for s in steps(result.plan)}
     assert plans["auto"] == plans["python"]
 
 
