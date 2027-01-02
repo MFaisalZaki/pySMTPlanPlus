@@ -19,6 +19,9 @@ dependencies = [
     "pyparsing>=3.0",
     "z3-solver>=4.13",
     "sympy>=1.12",
+    # The C++ engine. A commit of the fork, until pyPMT/rantanplan has its PDDL+ support
+    # and rantanplan.encoding; then it is a plain version again.
+    "rantanplan @ git+https://github.com/MFaisalZaki/RanTanPlan.git@43b41b5031f3cc2698b36c1cad973b02fa359309",
 ]
 
 [project.optional-dependencies]

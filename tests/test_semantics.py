@@ -11,7 +11,7 @@ from .conftest import make_planner, steps
 CHAIN_DOMAIN = """
 (define (domain chain)
   (:predicates (p) (q))
-  (:action a1 :parameters () :precondition () :effect (p))
+  (:action a1 :parameters () :effect (p))
   (:action a2 :parameters () :precondition (p) :effect (q)))
 """
 
@@ -110,7 +110,10 @@ def test_timed_initial_literal_delays_the_action():
     result = planner.solve()
     assert result.plan is not None
     (step,) = steps(result.plan)
-    assert step.time == Fraction(5)
+    if planner.engine == "cpp":  # an action interfering with the literal is not at its instant
+        assert step.time >= 5 + planner.options.min_happening_gap
+    else:
+        assert step.time == Fraction(5)
 
 
 EVENT_DOMAIN = """

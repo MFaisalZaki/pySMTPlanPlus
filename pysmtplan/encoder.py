@@ -29,13 +29,13 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 import z3
 from unified_planning.model import EffectKind, FNode
 from unified_planning.model.operators import OperatorKind
 from unified_planning.model.walkers.generic import handles
 
-from .algebra import Algebraist, polynomial_terms
 from .errors import UnsupportedFeatureError
 from .expressions import ArithmeticConverter
 from .grounding import (
@@ -47,6 +47,9 @@ from .grounding import (
     GroundProcess,
 )
 from .options import PlannerOptions
+
+if TYPE_CHECKING:  # it loads sympy, which the C++ engine does without
+    from .algebra import Algebraist
 
 # z3.And([]) and z3.Or([]) build applications without arguments, which z3
 # prints as the invalid SMT-LIB terms "and" and "or"; these two keep the
@@ -172,18 +175,132 @@ class _Writer:
     reads: set[int] = field(default_factory=set)
 
 
-class HappeningEncoder:
-    """Incrementally encodes a ground PDDL+ problem into a z3 solver."""
+class Encoder:
+    """An incremental encoding of a ground problem, and the solver that holds it.
 
-    def __init__(self, ground: GroundProblem, algebra: Algebraist, options: PlannerOptions):
+    A subclass says what the encoding is: :meth:`encode`, :meth:`_goal_at`,
+    :meth:`_value` and :meth:`duration`, the times ``t[h]`` of the happenings
+    and whether operator ``a`` starts at each, ``sta[a.id][h]``.
+    """
+
+    t: list[z3.ArithRef]
+    sta: dict[int, list[z3.BoolRef]]
+
+    def __init__(self, ground, options: PlannerOptions):
         self.g = ground
-        self.alg = algebra
         self.opt = options
-        self.B = options.cascade_bound
         self.H = 0
         self.timeout = options.solver_timeout  # seconds, of each call to the solver
         self.solver = self._make_solver()
         self.assertions = 0
+        self._goal: z3.BoolRef | None = None
+        self._goal_horizon = 0
+        self._answered_by: z3.Solver = self.solver
+
+    def encode(self, H: int) -> None:
+        """Extend the encoding to ``H`` happenings."""
+        raise NotImplementedError
+
+    def _goal_at(self, H: int) -> list[z3.BoolRef]:
+        """What holds after the last of ``H`` happenings of a plan."""
+        raise NotImplementedError
+
+    def _value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
+        raise NotImplementedError
+
+    def duration(self, model: z3.ModelRef, op_id: int, h: int) -> Fraction | None:
+        """How long the operator that starts at happening ``h`` takes; None for an
+        instantaneous action."""
+        raise NotImplementedError
+
+    def value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
+        """The value of a ground fluent after that many happenings, 0 for the initial state."""
+        if fluent in self.g.literal_index or fluent in self.g.function_index:
+            return self._value(fluent, happenings)
+        initial = self.g.problem.initial_value(fluent)  # nothing ever changes it
+        if fluent.type.is_bool_type():
+            return z3.BoolVal(initial.is_true())
+        return z3.RealVal(Fraction(initial.constant_value()))
+
+    def _make_solver(self) -> z3.Solver:
+        if self.opt.solver == "qfnra-nlsat":
+            solver = z3.Tactic("qfnra-nlsat").solver()
+        else:
+            solver = z3.Solver()
+        if self.opt.random_seed is not None:
+            z3.set_param("smt.random_seed", self.opt.random_seed)
+            z3.set_param("nlsat.seed", self.opt.random_seed)
+        return solver
+
+    def add(self, constraint: z3.BoolRef) -> None:
+        self.solver.add(constraint)
+        self.assertions += 1
+
+    def goal_assumption(self, H: int) -> z3.BoolRef:
+        """A fresh literal implying the goal at the last of ``H`` happenings."""
+        if self._goal is not None and self._goal_horizon == H:
+            return self._goal
+        goal = z3.Bool(f"goal@{H}")
+        self.add(z3.Implies(goal, z3_and(self._goal_at(H))))
+        self._goal, self._goal_horizon = goal, H
+        return goal
+
+    def require(self, H: int, constraint: z3.BoolRef) -> None:
+        """Ask ``constraint`` of the plans with ``H`` happenings, and of no longer one."""
+        self.add(z3.Implies(self.goal_assumption(H), constraint))
+
+    def _ask(self, solver: z3.Solver, goal: z3.BoolRef) -> z3.CheckSatResult:
+        if self.timeout is not None:
+            solver.set("timeout", max(1, int(self.timeout * 1000)))
+        self._answered_by = solver
+        return solver.check(goal)
+
+    def check(self, H: int | None = None) -> z3.CheckSatResult:
+        """Check whether a plan with ``H`` happenings exists.
+
+        With the default solver an *unknown* answer that is not a timeout is
+        retried with the ``qfnra-nlsat`` tactic, which is complete for
+        non-linear real arithmetic.
+        """
+        H = self.H if H is None else H
+        if H > self.H:
+            self.encode(H)
+        goal = self.goal_assumption(H)
+        result = self._ask(self.solver, goal)
+        if result == z3.unknown and self.opt.solver == "default":
+            reason = self.solver.reason_unknown()
+            if "timeout" not in reason and "canceled" not in reason:
+                fallback = z3.Tactic("qfnra-nlsat").solver()
+                fallback.add(*self.solver.assertions())
+                result = self._ask(fallback, goal)
+        return result
+
+    def reason_unknown(self) -> str:
+        return self._answered_by.reason_unknown()
+
+    def model(self) -> z3.ModelRef:
+        return self._answered_by.model()
+
+    def to_smt2(self, H: int) -> str:
+        """The encoding for ``H`` happenings, with the goal asserted, in SMT-LIB 2."""
+        self.encode(H)
+        self.solver.push()
+        self.solver.add(self.goal_assumption(H))
+        text = self.solver.to_smt2()
+        self.solver.pop()
+        return text
+
+
+class HappeningEncoder(Encoder):
+    """Incrementally encodes a ground PDDL+ problem into a z3 solver."""
+
+    def __init__(self, ground: GroundProblem, algebra: Algebraist, options: PlannerOptions):
+        from .algebra import polynomial_terms
+
+        super().__init__(ground, options)
+        self.alg = algebra
+        self._terms = polynomial_terms
+        self.B = options.cascade_bound
 
         self.t: list[z3.ArithRef] = []
         self.d: list[z3.ArithRef] = []
@@ -199,23 +316,10 @@ class HappeningEncoder:
         # state, and what each happening would owe if it were the last
         self._memory: list[tuple[z3.BoolRef, ...]] = [() for _ in ground.constraints]
         self._owed: list[list[z3.BoolRef]] = []
-        self._goal: z3.BoolRef | None = None
-        self._goal_horizon = 0
-        self._answered_by: z3.Solver = self.solver
         self._converter = _Z3Converter(self)
         self._build_tables()
 
     # -- setup -----------------------------------------------------------
-
-    def _make_solver(self) -> z3.Solver:
-        if self.opt.solver == "qfnra-nlsat":
-            solver = z3.Tactic("qfnra-nlsat").solver()
-        else:
-            solver = z3.Solver()
-        if self.opt.random_seed is not None:
-            z3.set_param("smt.random_seed", self.opt.random_seed)
-            z3.set_param("nlsat.seed", self.opt.random_seed)
-        return solver
 
     def _build_tables(self) -> None:
         """Index which operators add, delete or assign each fluent, and on what condition."""
@@ -255,10 +359,6 @@ class HappeningEncoder:
         for til in self.g.tils:
             register(til.effects, til.id, self.lit_til_add, self.lit_til_del, self.fn_til_assign)
 
-    def add(self, constraint: z3.BoolRef) -> None:
-        self.solver.add(constraint)
-        self.assertions += 1
-
     # -- expressions -----------------------------------------------------
 
     def expr(self, e: FNode, h: int, b: int) -> z3.ExprRef:
@@ -268,8 +368,10 @@ class HappeningEncoder:
     def conditions(self, conds: Iterable[FNode], h: int, b: int) -> z3.BoolRef:
         return z3_and([self.expr(c, h, b) for c in conds])
 
-    def value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
-        """The value of a state variable after that many happenings, 0 for the initial state."""
+    def duration(self, model: z3.ModelRef, op_id: int, h: int) -> Fraction | None:
+        return model_value(model, self.dur[op_id][h]) if op_id in self.dur else None
+
+    def _value(self, fluent: FNode, happenings: int) -> z3.ExprRef:
         if fluent in self.g.literal_index:
             layers = self.lit[self.g.literal_index[fluent]]
         else:
@@ -298,12 +400,12 @@ class HappeningEncoder:
 
     def flow_expr(self, polynomial, h: int) -> z3.ArithRef:
         """A flow polynomial over the interval starting at happening ``h``."""
-        return self._sum([self._term(c, m, h) for c, m in polynomial_terms(polynomial)])
+        return self._sum([self._term(c, m, h) for c, m in self._terms(polynomial)])
 
     def guarded_flow_expr(self, polynomial, h: int) -> z3.ArithRef:
         """A guarded flow: terms with operator indicators become ``If(running, term, 0)``."""
         groups: dict[frozenset[int], list[z3.ArithRef]] = defaultdict(list)
-        for coeff, monomial in polynomial_terms(polynomial):
+        for coeff, monomial in self._terms(polynomial):
             operators = frozenset(
                 self.alg.operator_id(s) for s in monomial if self.alg.is_indicator(s)
             )
@@ -740,65 +842,13 @@ class HappeningEncoder:
                 owed.append(z3.Not(self._memory[i][0]))
         self._owed.append(owed)
 
-    # -- goal and solving -------------------------------------------------
+    # -- goal -------------------------------------------------
 
-    def goal_assumption(self, H: int) -> z3.BoolRef:
-        """A fresh literal implying the goal at the last of ``H`` happenings."""
-        if self._goal is not None and self._goal_horizon == H:
-            return self._goal
+    def _goal_at(self, H: int) -> list[z3.BoolRef]:
         last = H - 1
         parts = [self.expr(goal, last, self.B - 1) for goal in self.g.goals]
         parts += [z3.Not(self.run[d.id][last]) for d in self.g.durative_actions]
-        parts += self._owed[last]
-        goal = z3.Bool(f"goal@{H}")
-        self.add(z3.Implies(goal, z3_and(parts)))
-        self._goal, self._goal_horizon = goal, H
-        return goal
-
-    def require(self, H: int, constraint: z3.BoolRef) -> None:
-        """Ask ``constraint`` of the plans with ``H`` happenings, and of no longer one."""
-        self.add(z3.Implies(self.goal_assumption(H), constraint))
-
-    def _ask(self, solver: z3.Solver, goal: z3.BoolRef) -> z3.CheckSatResult:
-        if self.timeout is not None:
-            solver.set("timeout", max(1, int(self.timeout * 1000)))
-        self._answered_by = solver
-        return solver.check(goal)
-
-    def check(self, H: int | None = None) -> z3.CheckSatResult:
-        """Check whether a plan with ``H`` happenings exists.
-
-        With the default solver an *unknown* answer that is not a timeout is
-        retried with the ``qfnra-nlsat`` tactic, which is complete for
-        non-linear real arithmetic.
-        """
-        H = self.H if H is None else H
-        if H > self.H:
-            self.encode(H)
-        goal = self.goal_assumption(H)
-        result = self._ask(self.solver, goal)
-        if result == z3.unknown and self.opt.solver == "default":
-            reason = self.solver.reason_unknown()
-            if "timeout" not in reason and "canceled" not in reason:
-                fallback = z3.Tactic("qfnra-nlsat").solver()
-                fallback.add(*self.solver.assertions())
-                result = self._ask(fallback, goal)
-        return result
-
-    def reason_unknown(self) -> str:
-        return self._answered_by.reason_unknown()
-
-    def model(self) -> z3.ModelRef:
-        return self._answered_by.model()
-
-    def to_smt2(self, H: int) -> str:
-        """The encoding for ``H`` happenings, with the goal asserted, in SMT-LIB 2."""
-        self.encode(H)
-        self.solver.push()
-        self.solver.add(self.goal_assumption(H))
-        text = self.solver.to_smt2()
-        self.solver.pop()
-        return text
+        return parts + self._owed[last]
 
 
 def model_value(model: z3.ModelRef, var: z3.ExprRef) -> Fraction | bool:
