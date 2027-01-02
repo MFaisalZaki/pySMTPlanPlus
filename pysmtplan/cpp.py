@@ -1,7 +1,7 @@
-"""The encoding made by the C++ core of RanTanPlan.
+"""The encoding made by the C++ core of RanTanPlan, which is in ``pysmtplan/rantanplan``.
 
 RanTanPlan grounds the problem, removes the actions that can never apply and
-writes the formula; its :class:`rantanplan.encoding.Encoding` hands that over as
+writes the formula; its :class:`~pysmtplan.rantanplan.encoding.Encoding` hands that over as
 z3 expressions, one happening after another. :class:`CppEncoder` gives them the
 interface of :class:`~pysmtplan.encoder.HappeningEncoder`, so the search, side
 constraints and enumeration are the same whichever made the encoding.
@@ -135,7 +135,7 @@ class CppEncoder(Encoder):
             or any(isinstance(a, DurativeAction) for a in problem.actions)
         )
         try:
-            from rantanplan.encoding import Encoding
+            from .rantanplan.encoding import Encoding
 
             # With time, an action may end where another starts: one start at a
             # happening is asked for in encode() instead.
@@ -145,7 +145,7 @@ class CppEncoder(Encoder):
                 epsilon=options.min_happening_gap,
             )
         except ImportError as error:
-            raise CppEngineError(f"rantanplan cannot be imported: {error}") from error
+            raise CppEngineError(f"it cannot be imported: {error}") from error
         except (UPException, UPValueError) as error:
             raise CppEngineError(str(error)) from error
         if problem.quality_metrics:
