@@ -83,6 +83,7 @@ class Algebraist:
         self.indicators: dict[int, sympy.Symbol] = {}
         self._indicator_to_op: dict[sympy.Symbol, int] = {}
         self.sum_flows: dict[int, sympy.Expr] = {}
+        self._slopes: dict[tuple[FNode, FNode], list[sympy.Expr]] = {}
         self._converter = _SympyConverter(dict(zip(ground.functions, self.symbols, strict=True)))
         self._collect()
         self._integrate_all()
@@ -108,6 +109,30 @@ class Algebraist:
 
     def has_flows(self, fid: int) -> bool:
         return bool(self.contributions.get(fid))
+
+    def slopes(self, lhs: FNode, rhs: FNode) -> list[sympy.Expr]:
+        """The derivatives of ``lhs - rhs`` in time, until they are constant.
+
+        None if the difference is at most linear in time (or not a polynomial,
+        in which case its value at two instants is all there is to go by).
+        Guarded flows, like ``sum_flows``.
+        """
+        if (lhs, rhs) not in self._slopes:
+            difference = self.to_sympy(lhs) - self.to_sympy(rhs)
+            difference = self._clamp_indicators(
+                difference.subs(
+                    {self.symbols[fid]: flow for fid, flow in self.sum_flows.items()},
+                    simultaneous=True,
+                )
+            )
+            found: list[sympy.Expr] = []
+            if difference.is_polynomial(self.t):
+                degree = sympy.Poly(difference, self.t).degree()
+                for _ in range(degree - 1):
+                    difference = sympy.diff(difference, self.t)
+                    found.append(difference)
+            self._slopes[lhs, rhs] = found
+        return self._slopes[lhs, rhs]
 
     # -- collection ------------------------------------------------------
 

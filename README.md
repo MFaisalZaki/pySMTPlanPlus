@@ -185,6 +185,11 @@ Expressions are translated to sympy and to z3 by one unified-planning `DagWalker
   `increase` effects on one fluent silently lose one update.
 * Over-all literal conditions are also checked at the happening where the action ends, as the
   original already does for numeric over-all conditions.
+* A condition may not change its truth unseen between two happenings. The original compares a
+  condition's value at the two ends, so it misses a curve that crosses zero and comes back; it
+  also does not notice a process that should start in between, or an over-all condition that
+  fails in between. Here each of these forces a happening, so such problems may need more
+  happenings than with the original.
 * Event effects at cascade layer `b` write layer `b+1` for every cascade bound; the original
   hard-codes the last two layers, which is only correct for the default `-c 2`.
 * Quality metrics (`:metric`) are parsed but ignored, as in the original: the planner returns

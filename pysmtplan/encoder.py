@@ -30,6 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+import sympy
 import z3
 from unified_planning.model import EffectKind, FNode
 from unified_planning.model.operators import OperatorKind
@@ -489,6 +490,10 @@ class HappeningEncoder:
         overall = self.conditions(d.overall_conditions, h, b)
         self.add(z3.Implies(run, overall))
         self.add(z3.Implies(end, overall))
+        if h > 0:
+            unseen = [c for c in d.overall_conditions if not self._is_told_by_its_ends(c)]
+            for must in self._boundary_constraints(unseen, h):
+                self.add(z3.Implies(self.run[d.id][h - 1], must))
         self._apply_effects(sta, d.start_effects, h, b, self.B - 1)
         self._apply_effects(end, d.end_effects, h, b, self.B - 1)
 
@@ -499,15 +504,51 @@ class HappeningEncoder:
             for lhs, rhs in collect_comparisons(cond):
                 before = self.expr(lhs, h - 1, self.B - 1) - self.expr(rhs, h - 1, self.B - 1)
                 after = self.expr(lhs, h, 0) - self.expr(rhs, h, 0)
-                out.append(before * after >= 0)
+                out.append(self._keeps_sign(self.alg.slopes(lhs, rhs), before, after, h - 1))
         return out
+
+    def _keeps_sign(
+        self, slopes: list[sympy.Expr], before: z3.ArithRef, after: z3.ArithRef, h: int
+    ) -> z3.BoolRef:
+        """A function of time does not change sign while time passes after happening ``h``.
+
+        ``before`` and ``after`` are its values at the ends and ``slopes`` its
+        derivatives, none if it is a straight line, for which the ends tell.
+        A curve must also not turn back in between on the side where it could
+        have crossed zero: one that is positive at both ends has no minimum.
+        For its slope at the ends to show that, the slope may turn only once,
+        so from degree 3 on the second derivative must keep its sign too.
+        """
+        positive, negative = [before >= 0, after >= 0], [before <= 0, after <= 0]
+        if not slopes:
+            return z3.Or(z3_and(positive), z3_and(negative))
+        leaving = self.guarded_flow_expr(slopes[0].subs(self.alg.t, 0), h)
+        arriving = self.guarded_flow_expr(slopes[0], h)
+        positive.append(z3.Or(leaving >= 0, arriving <= 0))
+        negative.append(z3.Or(leaving <= 0, arriving >= 0))
+        steady = z3.Or(z3_and(positive), z3_and(negative))
+        if len(slopes) == 1:
+            return steady
+        bend_leaving = self.guarded_flow_expr(slopes[1].subs(self.alg.t, 0), h)
+        bend_arriving = self.guarded_flow_expr(slopes[1], h)
+        return z3.And(steady, self._keeps_sign(slopes[2:], bend_leaving, bend_arriving, h))
+
+    def _is_told_by_its_ends(self, cond: FNode) -> bool:
+        """Whether a condition that holds at two happenings holds in between."""
+        comparisons = collect_comparisons(cond)
+        if not comparisons:
+            return True  # literals do not change in between
+        return (cond.is_le() or cond.is_lt() or cond.is_equals()) and not self.alg.slopes(
+            *comparisons[0]
+        )
 
     def _encode_process(self, p: GroundProcess, h: int) -> None:
         self._encode_running_operator(p.id, h)
         self.add(self.run[p.id][h] == self.conditions(p.preconditions, h, self.B - 1))
         if h > 0:
+            # whether it runs or not: a process may not start unnoticed either
             for must in self._boundary_constraints(p.preconditions, h):
-                self.add(z3.Implies(self.run[p.id][h - 1], must))
+                self.add(must)
 
     def _encode_event(self, ev: GroundEvent, h: int) -> None:
         for b in range(self.B - 1):
