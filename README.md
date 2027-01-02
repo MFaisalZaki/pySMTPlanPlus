@@ -10,7 +10,8 @@ polynomial change, processes, events, timed initial literals and PDDL3 trajector
 
 Instead of the C++ tool chain of the original (VAL's parser, the Piranha computer algebra
 system and the z3 C++ API) it is built on actively maintained libraries. The encoding is made by the
-C++ core of [RanTanPlan](https://github.com/MFaisalZaki/RanTanPlan), or by an encoder in Python that
+C++ core of [RanTanPlan](https://github.com/pyPMT/rantanplan), which is included here (see
+[`pysmtplan/rantanplan`](pysmtplan/rantanplan/README.md)), or by an encoder in Python that
 follows the original (see [Two engines](#two-engines)). The Python one uses:
 
 | Concern | Original SMTPlan+ | pysmtplan |
@@ -29,8 +30,8 @@ pip install .            # or: pip install -e ".[dev]" for development
 ```
 
 Python 3.10 or newer is required. The dependencies (`unified-planning`, `pyparsing`, `sympy`,
-`z3-solver`, `rantanplan`) are pulled in automatically. `rantanplan` is built from source, which takes
-a minute or two and needs git and a C++20 compiler. It is built against the newest `z3-solver`; if an
+`z3-solver`) are pulled in automatically. The C++ engine is built on installation, which takes
+a minute or two and needs a C++20 compiler. It is built against the newest `z3-solver`; if an
 older one is installed, `pysmtplan` warns and runs in Python.
 
 ## Usage

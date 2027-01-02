@@ -119,8 +119,8 @@ def test_events_on_cubic_flows_run_in_python(group, domain, problem, degree, eng
     assert planner.engine == engine and planner.solve().found
 
 
-def test_without_rantanplan_the_planner_says_so(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rantanplan.encoding", None)
+def test_without_the_cpp_engine_the_planner_says_so(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pysmtplan.rantanplan.encoding", None)
     with pytest.warns(UserWarning, match="runs in Python"):
         planner = make_planner(CHAIN_DOMAIN, CHAIN, upper_bound=3)
     assert planner.engine == "python" and planner.solve().found
