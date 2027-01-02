@@ -10,6 +10,28 @@ from pysmtplan import Planner, PlannerOptions, load_problem_from_strings
 BENCHMARKS = Path(__file__).resolve().parent.parent / "benchmarks"
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--engine",
+        choices=("auto", "python"),
+        default="auto",
+        help="the engine of the tests that are not about engines",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _engine(request, monkeypatch):
+    if request.module.__name__.endswith("test_engines"):
+        return
+    chosen = request.config.getoption("--engine")
+    plain = PlannerOptions.__init__
+
+    def init(self, *args, engine=chosen, **options):
+        plain(self, *args, engine=engine, **options)
+
+    monkeypatch.setattr(PlannerOptions, "__init__", init)
+
+
 @pytest.fixture(autouse=True)
 def _quiet_unified_planning():
     with warnings.catch_warnings():

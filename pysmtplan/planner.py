@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+import warnings
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -14,8 +15,8 @@ from unified_planning.io import PDDLWriter
 from unified_planning.model import FNode, Problem
 from unified_planning.plans import ActionInstance, TimeTriggeredPlan
 
-from .algebra import Algebraist
-from .encoder import HappeningEncoder, model_value, z3_or
+from .cpp import CppEncoder, CppEngineError, CppGroundProblem, slower
+from .encoder import Encoder, HappeningEncoder, model_value, z3_or
 from .errors import PySMTPlanError
 from .grounding import GroundProblem, ground
 from .options import PlannerOptions
@@ -24,7 +25,7 @@ from .pddl import load_problem
 Outcome = Mapping[FNode, "bool | int | Fraction"]
 """The values some ground fluents end on."""
 
-SideConstraints = Callable[[HappeningEncoder, int], Iterable[z3.BoolRef]]
+SideConstraints = Callable[[Encoder, int], Iterable[z3.BoolRef]]
 """What to ask of plans besides the problem, over the variables of the encoding.
 Called once for each number of happenings, when they are encoded. It returns
 what a plan of exactly that length must satisfy; what holds of its happenings
@@ -82,10 +83,33 @@ class Planner:
         self.side_constraints = side_constraints
         self._constrained: set[int] = set()
         self.problem = problem
+        self.ground: GroundProblem | CppGroundProblem
+        self.encoder: Encoder
+        self.engine = self.options.engine  # "cpp" or "python", once it is made
+        if self.engine != "python":
+            started = time.perf_counter()
+            try:
+                if self.engine == "auto" and (reason := slower(problem)):
+                    raise CppEngineError(reason)
+                self.encoder = CppEncoder(problem, self.options)
+            except CppEngineError as error:
+                if self.engine == "cpp":
+                    raise
+                self._log(f"Not the C++ engine: {error}")
+                if isinstance(error.__cause__, ImportError):
+                    warnings.warn(f"pysmtplan runs in Python: {error}", stacklevel=2)
+            else:
+                self.engine = "cpp"
+                self.ground = self.encoder.g
+                self._log(f"Grounded:\t{time.perf_counter() - started:.3f} seconds (C++)")
+                return
+        self.engine = "python"
         started = time.perf_counter()
-        self.ground: GroundProblem = ground(problem, self.options.undefined_numeric_default)
+        self.ground = ground(problem, self.options.undefined_numeric_default)
         self._log(f"Grounded:\t{time.perf_counter() - started:.3f} seconds")
         started = time.perf_counter()
+        from .algebra import Algebraist  # it loads sympy, which the C++ engine does without
+
         self.algebra = Algebraist(self.ground)
         self._log(f"Algebra:\t{time.perf_counter() - started:.3f} seconds")
         self.encoder = HappeningEncoder(self.ground, self.algebra, self.options)
@@ -148,8 +172,15 @@ class Planner:
         out. Without an upper bound it does not end by itself.
         """
         ground, limit = self.ground, self.options.time_limit
+        fluents = list(fluents)
         varied = [f for f in fluents if f in ground.literal_index or f in ground.function_index]
-        outcomes = [{f: o[f] for f in varied if f in o} for o in forbidden]
+        fixed = [f for f in fluents if f not in varied]
+        outcomes = [
+            {f: o[f] for f in varied if f in o}
+            for o in forbidden
+            # an outcome that a fluent which never changes rules out is not reached anyway
+            if all(self._begins(f) == o[f] for f in fixed if f in o)
+        ]
         started = time.perf_counter()
         tried: list[int] = []
 
@@ -196,6 +227,9 @@ class Planner:
                 yield result(self.extract_plan(model, H), trace=trace)
         return result()
 
+    def _begins(self, fluent: FNode) -> bool | int | Fraction:
+        return self.ground.problem.initial_value(fluent).constant_value()
+
     def plan(self) -> TimeTriggeredPlan | None:
         """Convenience wrapper around :meth:`solve`."""
         return self.solve().plan
@@ -215,7 +249,7 @@ class Planner:
             for op in self.ground.plan_operators:
                 if not model_value(model, enc.sta[op.id][h]):
                     continue
-                duration = model_value(model, enc.dur[op.id][h]) if op.id in enc.dur else None
+                duration = enc.duration(model, op.id, h)
                 arguments = tuple(em.ObjectExp(self.problem.object(name)) for name in op.parameters)
                 instance = ActionInstance(self.problem.action(op.name), arguments)
                 steps.append((time_h, instance, duration))

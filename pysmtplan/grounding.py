@@ -176,35 +176,37 @@ class GroundProblem:
         yield from self.durative_actions
 
 
+def define_missing_values(problem: Problem, numeric_default: Fraction | None) -> None:
+    """Boolean fluents default to false, numeric ones to ``numeric_default`` if given."""
+    em = problem.environment.expression_manager
+    for fluent in problem.fluents:
+        if problem.fluents_defaults.get(fluent) is not None:
+            continue
+        if fluent.type.is_bool_type():
+            value = em.FALSE()
+        elif numeric_default is None:
+            continue
+        elif fluent.type.is_int_type():
+            value = em.Int(int(numeric_default))
+        else:
+            value = em.Real(numeric_default)
+        for fluent_exp in get_all_fluent_exp(problem, fluent):
+            if problem.initial_value(fluent_exp) is None:
+                problem.set_initial_value(fluent_exp, value)
+
+
 class _Grounder:
     def __init__(self, problem: Problem, undefined_numeric_default: Fraction | None = None):
         # work on a copy: missing initial values are filled in below
         self.problem = problem = problem.clone()
         env = problem.environment
         self.em = env.expression_manager
-        self._define_missing_values(undefined_numeric_default)
+        define_missing_values(problem, undefined_numeric_default)
         self.static_fluents = problem.get_static_fluents()
         self.helper = GrounderHelper(problem)  # its simplifier folds static fluents
         self.quantifiers = ExpressionQuantifiersRemover(env)
         self.fluents = env.free_vars_extractor.get
         self.next_id = 0
-
-    def _define_missing_values(self, numeric_default: Fraction | None) -> None:
-        """Boolean fluents default to false, numeric ones to ``numeric_default`` if given."""
-        for fluent in self.problem.fluents:
-            if self.problem.fluents_defaults.get(fluent) is not None:
-                continue
-            if fluent.type.is_bool_type():
-                value = self.em.FALSE()
-            elif numeric_default is None:
-                continue
-            elif fluent.type.is_int_type():
-                value = self.em.Int(int(numeric_default))
-            else:
-                value = self.em.Real(numeric_default)
-            for fluent_exp in get_all_fluent_exp(self.problem, fluent):
-                if self.problem.initial_value(fluent_exp) is None:
-                    self.problem.set_initial_value(fluent_exp, value)
 
     # -- helpers ---------------------------------------------------------
 
